@@ -1,4 +1,4 @@
-use bevy::{pbr::MaterialPlugin, prelude::*};
+use bevy::{light::GlobalAmbientLight, pbr::MaterialPlugin, prelude::*};
 use bevy_shader_kit::{ShaderKitPlugin, SkyAtmosphere, SkyExt, SkyMaterial};
 use world_geology::WorldGeologyPlugin;
 
@@ -11,13 +11,22 @@ struct FlySpeed {
 }
 
 fn main() {
+    let mut asset_plugin = AssetPlugin::default();
+    if let Some(base) = bevy_shader_kit::root_base("assets") {
+        asset_plugin.file_path = base.display().to_string().replace('\\', "/");
+    }
     let mut app = App::new();
-    app.add_plugins(DefaultPlugins)
+    app.add_plugins(DefaultPlugins.set(asset_plugin))
         .add_plugins(ShaderKitPlugin)
         .add_plugins(WorldGeologyPlugin)
         .add_plugins(MaterialPlugin::<SkyMaterial>::default())
         .insert_resource(FlySpeed {
             meters_per_second: 60.0,
+        })
+        .insert_resource(GlobalAmbientLight {
+            color: Color::srgb(0.6, 0.72, 0.85),
+            brightness: 260.0,
+            ..default()
         })
         .add_systems(Startup, spawn_scene)
         .add_systems(Update, fly_camera);
