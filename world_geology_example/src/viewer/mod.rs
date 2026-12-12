@@ -1,9 +1,17 @@
+use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
 use bevy::prelude::*;
 
-use crate::world::regions::teleport_points;
+use crate::streaming::GeologyViewer;
+use crate::streaming::clipmap::{clipmap_config, min_active_level};
+use crate::streaming::voxel::VoxelTelemetry;
+use crate::world::regions::{region_name_at, teleport_points};
+use crate::{CLIPMAP_LEVELS, MacroWorld};
 
 #[derive(Component)]
 pub struct FlyCamera;
+
+#[derive(Component)]
+struct HudText;
 
 #[derive(Resource)]
 pub struct FlySpeed {
@@ -26,7 +34,9 @@ pub struct ViewerPlugin;
 impl Plugin for ViewerPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<FlySpeed>()
-            .add_systems(Update, (adjust_speed, teleport, fly_camera).chain());
+            .add_systems(Startup, spawn_hud)
+            .add_systems(Update, (adjust_speed, teleport, fly_camera).chain())
+            .add_systems(Update, update_hud);
     }
 }
 
@@ -114,5 +124,64 @@ fn fly_camera(
             transform.rotate_local_y(look.x * 1.2 * dt);
             transform.rotate_local_x(look.y * 1.2 * dt);
         }
+    }
+}
+
+fn spawn_hud(mut commands: Commands) {
+    let text = commands
+        .spawn((
+            HudText,
+            Text::default(),
+            TextFont::from_font_size(16.0),
+            TextColor(Color::srgb(0.8, 1.0, 0.8)),
+            Pickable::IGNORE,
+        ))
+        .id();
+    commands
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(4.0),
+                top: Val::Px(4.0),
+                flex_direction: FlexDirection::Column,
+                padding: UiRect::all(Val::Px(6.0)),
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.5)),
+            Pickable::IGNORE,
+        ))
+        .add_child(text);
+}
+
+fn update_hud(
+    diagnostics: Res<DiagnosticsStore>,
+    telemetry: Res<VoxelTelemetry>,
+    viewer: Res<GeologyViewer>,
+    speed: Res<FlySpeed>,
+    world: Res<MacroWorld>,
+    mut text: Single<&mut Text, With<HudText>>,
+) {
+    let fps = diagnostics
+        .get(&FrameTimeDiagnosticsPlugin::FPS)
+        .and_then(|d| d.smoothed())
+        .unwrap_or(0.0);
+    let ground = world.ground_height(viewer.position.x, viewer.position.z);
+    let height = (viewer.position.y - ground).max(1.0);
+    let active = CLIPMAP_LEVELS.saturating_sub(min_active_level(height, &clipmap_config()));
+    let region = region_name_at(viewer.position.x, viewer.position.z);
+    let rendered = format!(
+        "fps {fps:.0}   speed {:.0} m/s\nregion {region}   alt {:.0} m\nclipmap levels {active}/{CLIPMAP_LEVELS}\nvoxel pool {} occupied   {} free   empty {} (hits {})\ndrawn {}   skipped {}   evictions {}",
+        speed.meters_per_second,
+        viewer.position.y,
+        telemetry.occupied,
+        telemetry.free,
+        telemetry.empty_cached,
+        telemetry.empty_hits,
+        telemetry.drawn,
+        telemetry.skipped,
+        telemetry.evictions,
+    );
+    if text.as_str() != rendered {
+        **text = Text::from(rendered);
     }
 }
