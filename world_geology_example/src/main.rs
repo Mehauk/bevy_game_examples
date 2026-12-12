@@ -1,6 +1,6 @@
 use bevy::{
-    core_pipeline::tonemapping::Tonemapping, light::GlobalAmbientLight, pbr::MaterialPlugin,
-    prelude::*,
+    camera_controller::free_camera::FreeCamera, core_pipeline::tonemapping::Tonemapping,
+    light::GlobalAmbientLight, pbr::MaterialPlugin, prelude::*,
 };
 use bevy_shader_kit::{ShaderKitPlugin, SkyAtmosphere, SkyExt, SkyMaterial};
 use world_geology::viewer::{FlyCamera, ViewerPlugin};
@@ -42,6 +42,11 @@ fn spawn_scene(
             ..default()
         }),
         FlyCamera,
+        FreeCamera {
+            walk_speed: 60.0,
+            run_speed: 240.0,
+            ..default()
+        },
         Transform::from_xyz(0.0, 420.0, 2600.0).looking_at(Vec3::new(0.0, 200.0, -600.0), Vec3::Y),
     ));
 

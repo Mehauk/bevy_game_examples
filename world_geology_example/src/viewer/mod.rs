@@ -1,3 +1,6 @@
+use std::f32::consts::FRAC_PI_2;
+
+use bevy::camera_controller::free_camera::{FreeCamera, FreeCameraPlugin, FreeCameraState};
 use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
 use bevy::gizmos::gizmos::Gizmos;
 use bevy::pbr::wireframe::{WireframeConfig, WireframePlugin};
@@ -21,42 +24,41 @@ struct DebugModes {
     block_bounds: bool,
 }
 
-#[derive(Resource)]
-pub struct FlySpeed {
-    pub meters_per_second: f32,
-}
-
-impl Default for FlySpeed {
-    fn default() -> Self {
-        Self {
-            meters_per_second: 60.0,
-        }
-    }
-}
-
 const MIN_SPEED: f32 = 5.0;
 const MAX_SPEED: f32 = 400.0;
+const RUN_RATIO: f32 = 4.0;
+const SPEED_STEP: f32 = 1.25;
+const LOOK_RADIANS_PER_SECOND: f32 = 1.2;
 
 pub struct ViewerPlugin;
 
 impl Plugin for ViewerPlugin {
     fn build(&self, app: &mut App) {
-        app.add_plugins(WireframePlugin::default())
-            .init_resource::<FlySpeed>()
+        app.add_plugins((WireframePlugin::default(), FreeCameraPlugin))
             .init_resource::<DebugModes>()
             .add_systems(Startup, spawn_hud)
-            .add_systems(Update, (adjust_speed, teleport, fly_camera).chain())
+            .add_systems(Update, (adjust_speed, teleport, arrow_key_look).chain())
             .add_systems(Update, (toggle_debug_modes, draw_block_bounds))
             .add_systems(Update, update_hud);
     }
 }
 
-fn adjust_speed(keys: Res<ButtonInput<KeyCode>>, mut speed: ResMut<FlySpeed>) {
-    if keys.pressed(KeyCode::BracketLeft) {
-        speed.meters_per_second = (speed.meters_per_second * 0.5).max(MIN_SPEED);
+fn adjust_speed(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut cameras: Query<&mut FreeCamera, With<FlyCamera>>,
+) {
+    let faster = keys.pressed(KeyCode::BracketRight);
+    if faster == keys.pressed(KeyCode::BracketLeft) {
+        return;
     }
-    if keys.pressed(KeyCode::BracketRight) {
-        speed.meters_per_second = (speed.meters_per_second * 2.0).min(MAX_SPEED);
+    let factor = if faster {
+        SPEED_STEP
+    } else {
+        1.0 / SPEED_STEP
+    };
+    for mut camera in &mut cameras {
+        camera.walk_speed = (camera.walk_speed * factor).clamp(MIN_SPEED, MAX_SPEED);
+        camera.run_speed = camera.walk_speed * RUN_RATIO;
     }
 }
 
@@ -81,60 +83,33 @@ fn teleport(keys: Res<ButtonInput<KeyCode>>, mut cameras: Query<&mut Transform, 
     }
 }
 
-fn fly_camera(
+fn arrow_key_look(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
-    speed: Res<FlySpeed>,
-    mut cameras: Query<&mut Transform, With<FlyCamera>>,
+    mut cameras: Query<(&mut Transform, &mut FreeCameraState), With<FlyCamera>>,
 ) {
+    let mut look = Vec2::ZERO;
+    if keys.pressed(KeyCode::ArrowLeft) {
+        look.x += 1.0;
+    }
+    if keys.pressed(KeyCode::ArrowRight) {
+        look.x -= 1.0;
+    }
+    if keys.pressed(KeyCode::ArrowUp) {
+        look.y += 1.0;
+    }
+    if keys.pressed(KeyCode::ArrowDown) {
+        look.y -= 1.0;
+    }
+    if look == Vec2::ZERO {
+        return;
+    }
     let dt = time.delta_secs().min(0.05);
-    let boost = if keys.pressed(KeyCode::ShiftLeft) {
-        4.0
-    } else if keys.pressed(KeyCode::ControlLeft) {
-        0.25
-    } else {
-        1.0
-    };
-    for mut transform in &mut cameras {
-        let mut move_dir = Vec3::ZERO;
-        if keys.pressed(KeyCode::KeyW) {
-            move_dir += *transform.forward();
-        }
-        if keys.pressed(KeyCode::KeyS) {
-            move_dir -= *transform.forward();
-        }
-        if keys.pressed(KeyCode::KeyD) {
-            move_dir += *transform.right();
-        }
-        if keys.pressed(KeyCode::KeyA) {
-            move_dir -= *transform.right();
-        }
-        if keys.pressed(KeyCode::KeyE) {
-            move_dir += Vec3::Y;
-        }
-        if keys.pressed(KeyCode::KeyQ) {
-            move_dir -= Vec3::Y;
-        }
-        if move_dir != Vec3::ZERO {
-            transform.translation += move_dir.normalize() * speed.meters_per_second * boost * dt;
-        }
-        let mut look = Vec2::ZERO;
-        if keys.pressed(KeyCode::ArrowLeft) {
-            look.x += 1.0;
-        }
-        if keys.pressed(KeyCode::ArrowRight) {
-            look.x -= 1.0;
-        }
-        if keys.pressed(KeyCode::ArrowUp) {
-            look.y += 1.0;
-        }
-        if keys.pressed(KeyCode::ArrowDown) {
-            look.y -= 1.0;
-        }
-        if look != Vec2::ZERO {
-            transform.rotate_local_y(look.x * 1.2 * dt);
-            transform.rotate_local_x(look.y * 1.2 * dt);
-        }
+    for (mut transform, mut state) in &mut cameras {
+        state.yaw += look.x * LOOK_RADIANS_PER_SECOND * dt;
+        state.pitch =
+            (state.pitch + look.y * LOOK_RADIANS_PER_SECOND * dt).clamp(-FRAC_PI_2, FRAC_PI_2);
+        transform.rotation = Quat::from_euler(EulerRot::ZYX, 0.0, state.yaw, state.pitch);
     }
 }
 
@@ -198,7 +173,7 @@ fn update_hud(
     diagnostics: Res<DiagnosticsStore>,
     telemetry: Res<VoxelTelemetry>,
     viewer: Res<GeologyViewer>,
-    speed: Res<FlySpeed>,
+    camera: Single<&FreeCamera, With<FlyCamera>>,
     world: Res<MacroWorld>,
     mut text: Single<&mut Text, With<HudText>>,
 ) {
@@ -212,7 +187,7 @@ fn update_hud(
     let region = region_name_at(viewer.position.x, viewer.position.z);
     let rendered = format!(
         "fps {fps:.0}   speed {:.0} m/s\nregion {region}   alt {:.0} m\nclipmap levels {active}/{CLIPMAP_LEVELS}\nvoxel pool {} occupied   {} free   empty {} (hits {})\ndrawn {}   skipped {}   evictions {}",
-        speed.meters_per_second,
+        camera.walk_speed,
         viewer.position.y,
         telemetry.occupied,
         telemetry.free,
