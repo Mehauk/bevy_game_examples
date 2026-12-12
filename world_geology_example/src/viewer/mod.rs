@@ -7,8 +7,9 @@ use bevy::pbr::wireframe::{WireframeConfig, WireframePlugin};
 use bevy::prelude::*;
 
 use crate::streaming::GeologyViewer;
+use crate::streaming::RegenerateTerrain;
 use crate::streaming::clipmap::{ClipmapDebugTint, clipmap_config, min_active_level};
-use crate::streaming::voxel::{VoxelStreamer, VoxelTelemetry, key_aabb};
+use crate::streaming::voxel::{VoxelOcclusionView, VoxelStreamer, VoxelTelemetry, key_aabb};
 use crate::world::regions::{region_name_at, teleport_points};
 use crate::{CLIPMAP_LEVELS, MacroWorld};
 
@@ -22,6 +23,7 @@ struct HudText;
 struct DebugModes {
     wireframe: bool,
     block_bounds: bool,
+    ground_collision: bool,
 }
 
 const MIN_SPEED: f32 = 5.0;
@@ -29,16 +31,23 @@ const MAX_SPEED: f32 = 400.0;
 const RUN_RATIO: f32 = 4.0;
 const SPEED_STEP: f32 = 1.25;
 const LOOK_RADIANS_PER_SECOND: f32 = 1.2;
+const TELEPORT_CLEARANCE: f32 = 25.0;
+const EYE_HEIGHT: f32 = 3.0;
 
 pub struct ViewerPlugin;
 
 impl Plugin for ViewerPlugin {
     fn build(&self, app: &mut App) {
-        app.add_plugins((WireframePlugin::default(), FreeCameraPlugin))
+        app.add_plugins((
+            WireframePlugin::default(),
+            FreeCameraPlugin,
+            FrameTimeDiagnosticsPlugin::default(),
+        ))
             .init_resource::<DebugModes>()
             .add_systems(Startup, spawn_hud)
             .add_systems(Update, (adjust_speed, teleport, arrow_key_look).chain())
             .add_systems(Update, (toggle_debug_modes, draw_block_bounds))
+            .add_systems(Update, keep_camera_above_ground)
             .add_systems(Update, update_hud);
     }
 }
@@ -62,7 +71,11 @@ fn adjust_speed(
     }
 }
 
-fn teleport(keys: Res<ButtonInput<KeyCode>>, mut cameras: Query<&mut Transform, With<FlyCamera>>) {
+fn teleport(
+    keys: Res<ButtonInput<KeyCode>>,
+    world: Res<MacroWorld>,
+    mut cameras: Query<&mut Transform, With<FlyCamera>>,
+) {
     let points = teleport_points();
     let targets = [
         (KeyCode::Digit1, 0),
@@ -77,8 +90,10 @@ fn teleport(keys: Res<ButtonInput<KeyCode>>, mut cameras: Query<&mut Transform, 
         }
         let (name, at) = points[index];
         let _ = name;
+        let floor = world.ground_height(at.x, at.z) + TELEPORT_CLEARANCE;
         for mut transform in &mut cameras {
             transform.translation = at;
+            transform.translation.y = at.y.max(floor);
         }
     }
 }
@@ -118,6 +133,8 @@ fn toggle_debug_modes(
     mut modes: ResMut<DebugModes>,
     mut wireframe: ResMut<WireframeConfig>,
     mut tint: ResMut<ClipmapDebugTint>,
+    mut occlusion: ResMut<VoxelOcclusionView>,
+    mut regen: ResMut<RegenerateTerrain>,
 ) {
     if keys.just_pressed(KeyCode::F2) {
         modes.wireframe = !modes.wireframe;
@@ -128,6 +145,30 @@ fn toggle_debug_modes(
     }
     if keys.just_pressed(KeyCode::F4) {
         tint.0 = !tint.0;
+    }
+    if keys.just_pressed(KeyCode::F5) {
+        occlusion.0 = !occlusion.0;
+    }
+    if keys.just_pressed(KeyCode::F6) {
+        regen.0 = true;
+    }
+    if keys.just_pressed(KeyCode::F7) {
+        modes.ground_collision = !modes.ground_collision;
+    }
+}
+
+fn keep_camera_above_ground(
+    modes: Res<DebugModes>,
+    world: Res<MacroWorld>,
+    mut cameras: Query<&mut Transform, With<FlyCamera>>,
+) {
+    if !modes.ground_collision {
+        return;
+    }
+    for mut transform in &mut cameras {
+        let at = transform.translation;
+        let floor = world.ground_height(at.x, at.z) + EYE_HEIGHT;
+        transform.translation.y = at.y.max(floor);
     }
 }
 
@@ -175,6 +216,8 @@ fn update_hud(
     viewer: Res<GeologyViewer>,
     camera: Single<&FreeCamera, With<FlyCamera>>,
     world: Res<MacroWorld>,
+    modes: Res<DebugModes>,
+    occlusion: Res<VoxelOcclusionView>,
     mut text: Single<&mut Text, With<HudText>>,
 ) {
     let fps = diagnostics
@@ -197,7 +240,28 @@ fn update_hud(
         telemetry.skipped,
         telemetry.evictions,
     );
+    let rendered = format!("{rendered}{}", mode_line(&modes, occlusion.0));
     if text.as_str() != rendered {
         **text = Text::from(rendered);
     }
+}
+
+fn mode_line(modes: &DebugModes, occlusion: bool) -> String {
+    let mut active: Vec<&str> = Vec::new();
+    if modes.wireframe {
+        active.push("wireframe");
+    }
+    if modes.block_bounds {
+        active.push("bounds");
+    }
+    if occlusion {
+        active.push("ao");
+    }
+    if modes.ground_collision {
+        active.push("collision");
+    }
+    if active.is_empty() {
+        return String::new();
+    }
+    format!("\ndebug {}", active.join(" "))
 }
