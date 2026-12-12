@@ -4,7 +4,7 @@ use bevy::pbr::wireframe::{WireframeConfig, WireframePlugin};
 use bevy::prelude::*;
 
 use crate::streaming::GeologyViewer;
-use crate::streaming::clipmap::{clipmap_config, min_active_level};
+use crate::streaming::clipmap::{ClipmapDebugTint, clipmap_config, min_active_level};
 use crate::streaming::voxel::{VoxelStreamer, VoxelTelemetry, key_aabb};
 use crate::world::regions::{region_name_at, teleport_points};
 use crate::{CLIPMAP_LEVELS, MacroWorld};
@@ -142,6 +142,7 @@ fn toggle_debug_modes(
     keys: Res<ButtonInput<KeyCode>>,
     mut modes: ResMut<DebugModes>,
     mut wireframe: ResMut<WireframeConfig>,
+    mut tint: ResMut<ClipmapDebugTint>,
 ) {
     if keys.just_pressed(KeyCode::F2) {
         modes.wireframe = !modes.wireframe;
@@ -149,6 +150,9 @@ fn toggle_debug_modes(
     }
     if keys.just_pressed(KeyCode::F3) {
         modes.block_bounds = !modes.block_bounds;
+    }
+    if keys.just_pressed(KeyCode::F4) {
+        tint.0 = !tint.0;
     }
 }
 
