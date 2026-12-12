@@ -1,14 +1,7 @@
 use bevy::{light::GlobalAmbientLight, pbr::MaterialPlugin, prelude::*};
 use bevy_shader_kit::{ShaderKitPlugin, SkyAtmosphere, SkyExt, SkyMaterial};
+use world_geology::viewer::{FlyCamera, ViewerPlugin};
 use world_geology::WorldGeologyPlugin;
-
-#[derive(Component)]
-struct FlyCamera;
-
-#[derive(Resource)]
-struct FlySpeed {
-    meters_per_second: f32,
-}
 
 fn main() {
     let mut asset_plugin = AssetPlugin::default();
@@ -19,17 +12,14 @@ fn main() {
     app.add_plugins(DefaultPlugins.set(asset_plugin))
         .add_plugins(ShaderKitPlugin)
         .add_plugins(WorldGeologyPlugin)
+        .add_plugins(ViewerPlugin)
         .add_plugins(MaterialPlugin::<SkyMaterial>::default())
-        .insert_resource(FlySpeed {
-            meters_per_second: 60.0,
-        })
         .insert_resource(GlobalAmbientLight {
             color: Color::srgb(0.6, 0.72, 0.85),
             brightness: 260.0,
             ..default()
         })
-        .add_systems(Startup, spawn_scene)
-        .add_systems(Update, fly_camera);
+        .add_systems(Startup, spawn_scene);
     #[cfg(feature = "standalone")]
     app.add_plugins(bevy_brp_extras::BrpExtrasPlugin::default());
     app.run();
@@ -77,61 +67,4 @@ fn spawn_scene(
         })),
         Transform::from_scale(Vec3::splat(12000.0)),
     ));
-}
-
-fn fly_camera(
-    time: Res<Time>,
-    keys: Res<ButtonInput<KeyCode>>,
-    speed: Res<FlySpeed>,
-    mut cameras: Query<&mut Transform, With<FlyCamera>>,
-) {
-    let dt = time.delta_secs().min(0.05);
-    let boost = if keys.pressed(KeyCode::ShiftLeft) {
-        4.0
-    } else if keys.pressed(KeyCode::ControlLeft) {
-        0.25
-    } else {
-        1.0
-    };
-    for mut transform in &mut cameras {
-        let mut move_dir = Vec3::ZERO;
-        if keys.pressed(KeyCode::KeyW) {
-            move_dir += *transform.forward();
-        }
-        if keys.pressed(KeyCode::KeyS) {
-            move_dir -= *transform.forward();
-        }
-        if keys.pressed(KeyCode::KeyD) {
-            move_dir += *transform.right();
-        }
-        if keys.pressed(KeyCode::KeyA) {
-            move_dir -= *transform.right();
-        }
-        if keys.pressed(KeyCode::KeyE) {
-            move_dir += Vec3::Y;
-        }
-        if keys.pressed(KeyCode::KeyQ) {
-            move_dir -= Vec3::Y;
-        }
-        if move_dir != Vec3::ZERO {
-            transform.translation += move_dir.normalize() * speed.meters_per_second * boost * dt;
-        }
-        let mut look = Vec2::ZERO;
-        if keys.pressed(KeyCode::ArrowLeft) {
-            look.x += 1.0;
-        }
-        if keys.pressed(KeyCode::ArrowRight) {
-            look.x -= 1.0;
-        }
-        if keys.pressed(KeyCode::ArrowUp) {
-            look.y += 1.0;
-        }
-        if keys.pressed(KeyCode::ArrowDown) {
-            look.y -= 1.0;
-        }
-        if look != Vec2::ZERO {
-            transform.rotate_local_y(look.x * 1.2 * dt);
-            transform.rotate_local_x(look.y * 1.2 * dt);
-        }
-    }
 }
