@@ -1,4 +1,7 @@
-use bevy::{light::GlobalAmbientLight, pbr::MaterialPlugin, prelude::*};
+use bevy::{
+    core_pipeline::tonemapping::Tonemapping, light::GlobalAmbientLight, pbr::MaterialPlugin,
+    prelude::*,
+};
 use bevy_shader_kit::{ShaderKitPlugin, SkyAtmosphere, SkyExt, SkyMaterial};
 use world_geology::viewer::{FlyCamera, ViewerPlugin};
 use world_geology::WorldGeologyPlugin;
@@ -33,6 +36,7 @@ fn spawn_scene(
     commands.spawn((
         Name::new("FlyCamera"),
         Camera3d::default(),
+        Tonemapping::AcesFitted,
         Projection::Perspective(PerspectiveProjection {
             far: 24000.0,
             ..default()
