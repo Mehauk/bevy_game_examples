@@ -1,9 +1,11 @@
 use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
+use bevy::gizmos::gizmos::Gizmos;
+use bevy::pbr::wireframe::{WireframeConfig, WireframePlugin};
 use bevy::prelude::*;
 
 use crate::streaming::GeologyViewer;
 use crate::streaming::clipmap::{clipmap_config, min_active_level};
-use crate::streaming::voxel::VoxelTelemetry;
+use crate::streaming::voxel::{VoxelStreamer, VoxelTelemetry, key_aabb};
 use crate::world::regions::{region_name_at, teleport_points};
 use crate::{CLIPMAP_LEVELS, MacroWorld};
 
@@ -12,6 +14,12 @@ pub struct FlyCamera;
 
 #[derive(Component)]
 struct HudText;
+
+#[derive(Resource, Default)]
+struct DebugModes {
+    wireframe: bool,
+    block_bounds: bool,
+}
 
 #[derive(Resource)]
 pub struct FlySpeed {
@@ -33,9 +41,12 @@ pub struct ViewerPlugin;
 
 impl Plugin for ViewerPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<FlySpeed>()
+        app.add_plugins(WireframePlugin::default())
+            .init_resource::<FlySpeed>()
+            .init_resource::<DebugModes>()
             .add_systems(Startup, spawn_hud)
             .add_systems(Update, (adjust_speed, teleport, fly_camera).chain())
+            .add_systems(Update, (toggle_debug_modes, draw_block_bounds))
             .add_systems(Update, update_hud);
     }
 }
@@ -124,6 +135,32 @@ fn fly_camera(
             transform.rotate_local_y(look.x * 1.2 * dt);
             transform.rotate_local_x(look.y * 1.2 * dt);
         }
+    }
+}
+
+fn toggle_debug_modes(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut modes: ResMut<DebugModes>,
+    mut wireframe: ResMut<WireframeConfig>,
+) {
+    if keys.just_pressed(KeyCode::F2) {
+        modes.wireframe = !modes.wireframe;
+        wireframe.global = modes.wireframe;
+    }
+    if keys.just_pressed(KeyCode::F3) {
+        modes.block_bounds = !modes.block_bounds;
+    }
+}
+
+fn draw_block_bounds(modes: Res<DebugModes>, streamer: Res<VoxelStreamer>, mut gizmos: Gizmos) {
+    if !modes.block_bounds {
+        return;
+    }
+    for key in &streamer.desired {
+        let aabb = key_aabb(*key);
+        let mut transform = Transform::from_translation(Vec3::from(aabb.center));
+        transform.scale = (aabb.half_extents * 2.0).into();
+        gizmos.cube(transform, Color::srgba(1.0, 0.0, 1.0, 0.4));
     }
 }
 
