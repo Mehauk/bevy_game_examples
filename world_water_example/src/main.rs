@@ -11,7 +11,7 @@ use bevy::{
         GltfExtras, GltfMaterialExtras, GltfMaterialName, GltfMeshExtras, GltfMeshName,
         GltfSceneExtras, GltfSceneName,
     },
-    light::GlobalAmbientLight,
+    light::{GlobalAmbientLight, NotShadowCaster},
     mesh::{Indices, PrimitiveTopology},
     pbr::MaterialPlugin,
     prelude::*,
@@ -830,6 +830,15 @@ fn grid_quad(bounds: (Vec2, Vec2), level: f32, cells: usize) -> Mesh {
     mesh
 }
 
+fn brp_extras_plugin(
+) -> bevy_brp_extras::BrpExtrasPlugin<bevy_brp_extras::PortConfigured> {
+    let port = std::env::var("BRP_EXTRAS_PORT")
+        .ok()
+        .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or(15711);
+    bevy_brp_extras::BrpExtrasPlugin::with_port(port)
+}
+
 fn main() {
     let asset_plugin = AssetPlugin {
         file_path: asset_root(),
@@ -849,7 +858,7 @@ fn main() {
             brightness: 260.0,
             ..default()
         })
-        .add_plugins(bevy_brp_extras::BrpExtrasPlugin::default());
+        .add_plugins(brp_extras_plugin());
     register_scene_types(&mut app);
     app.add_systems(Startup, spawn_view);
     app.run();
@@ -931,6 +940,7 @@ fn spawn_view(
             },
         })),
         Transform::from_scale(Vec3::splat(12000.0)),
+        NotShadowCaster,
     ));
 }
 

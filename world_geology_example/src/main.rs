@@ -109,6 +109,7 @@ fn spawn_scene(
             },
         })),
         Transform::from_scale(Vec3::splat(SKYBOX_HALF_EXTENT)),
+        NotShadowCaster,
     ));
 }
 
