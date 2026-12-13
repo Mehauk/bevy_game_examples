@@ -1,0 +1,1226 @@
+use std::f32::consts::FRAC_PI_2;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use bevy::{
+    asset::RenderAssetUsages,
+    camera::primitives::Aabb,
+    camera_controller::free_camera::{FreeCamera, FreeCameraPlugin, FreeCameraState},
+    core_pipeline::tonemapping::Tonemapping,
+    gltf::{
+        GltfExtras, GltfMaterialExtras, GltfMaterialName, GltfMeshExtras, GltfMeshName,
+        GltfSceneExtras, GltfSceneName,
+    },
+    light::GlobalAmbientLight,
+    mesh::{Indices, PrimitiveTopology},
+    pbr::MaterialPlugin,
+    prelude::*,
+};
+use bevy_shader_kit::{ShaderKitPlugin, SkyAtmosphere, SkyExt, SkyMaterial, WorldField};
+use bevy_splines::{
+    CorridorProfile, CrossSection, ExtrudeConfig, SampledSpline, SplineChannel, SplineSpec,
+    extrude_corridor,
+};
+use world_water::boat::{Boat, BoatPlugin};
+use world_water::bodies::bake::{LakeBasinShape, RiverSpline, WaterBakeSpec, bake_water_field};
+use world_water::buoyancy::{BuoyancySystems, BuoyancyWaterSamples, Buoyant};
+use world_water::ripples::{RippleField, RippleSystems};
+use world_water::{
+    FftBakeReceiver, FftSwellField, OceanExclusionZone, SeaBed, SeaState, SeaViewer, WaterBodies,
+    WaterBody, WaterBodyId, WaterBodyKind, WaterBodyMaterial, WaterDye, WaterKitPlugin,
+    WaterMaterial, WaterPlugin, WaterQuery, WaterSample, WaterSurface, scalar_field_image,
+    terrain_field_image,
+};
+
+pub const WORLD_HALF: f32 = 300.0;
+pub const FIELD_CELLS: u32 = 256;
+pub const TERRAIN_CELLS: u32 = 193;
+pub const SEA_LEVEL: f32 = 0.0;
+pub const RIVER_LEVEL: f32 = 3.0;
+pub const RIVER_WIDTH: f32 = 9.0;
+pub const RIVER_SPEED: f32 = 1.0;
+
+const TERRAIN_STEP: f32 = 2.0 * WORLD_HALF / (TERRAIN_CELLS - 1) as f32;
+
+const fn cells(count: i32) -> f32 {
+    count as f32 * TERRAIN_STEP
+}
+
+pub const LAKE_CROWN: (Vec2, Vec2) = (Vec2::splat(cells(-9)), Vec2::splat(cells(9)));
+pub const LAKE_TERRACE: (Vec2, Vec2) = (vec2(cells(20), cells(-5)), vec2(cells(31), cells(5)));
+pub const LAKE_SHORE: (Vec2, Vec2) = (vec2(cells(-45), cells(-6)), vec2(cells(-35), cells(6)));
+pub const RIVER_BOUNDS: (Vec2, Vec2) = (vec2(cells(34), cells(-46)), vec2(cells(45), cells(46)));
+
+const LAKE_CROWN_LEVEL: f32 = 10.5;
+const LAKE_TERRACE_LEVEL: f32 = 5.5;
+const LAKE_SHORE_LEVEL: f32 = 0.5;
+const LAKE_CELLS: usize = 16;
+
+const STILL_DYE: WaterDye = WaterDye {
+    shallow: Vec3::new(0.34, 0.62, 0.46),
+    deep: Vec3::new(0.04, 0.20, 0.14),
+    beers_law: 1.1,
+    depth_offset: 0.0,
+    tint_exponent: 1.0,
+    pad0: 0.0,
+};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Step {
+    pub half: f32,
+    pub height: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Pit {
+    pub min: Vec2,
+    pub max: Vec2,
+    pub floor: f32,
+}
+
+impl Pit {
+    fn holds(&self, at: Vec2) -> bool {
+        at.x >= self.min.x && at.x <= self.max.x && at.y >= self.min.y && at.y <= self.max.y
+    }
+}
+
+#[derive(Clone, Debug, Resource)]
+pub struct Staircase {
+    pub steps: Vec<Step>,
+    pub pits: Vec<Pit>,
+}
+
+impl Staircase {
+    pub fn terrace() -> Self {
+        Self {
+            steps: vec![
+                Step {
+                    half: cells(96),
+                    height: -9.0,
+                },
+                Step {
+                    half: cells(77),
+                    height: -3.0,
+                },
+                Step {
+                    half: cells(46),
+                    height: 2.0,
+                },
+                Step {
+                    half: cells(32),
+                    height: 7.0,
+                },
+                Step {
+                    half: cells(14),
+                    height: 12.0,
+                },
+            ],
+            pits: vec![
+                Pit {
+                    min: LAKE_CROWN.0,
+                    max: LAKE_CROWN.1,
+                    floor: 8.0,
+                },
+                Pit {
+                    min: LAKE_TERRACE.0,
+                    max: LAKE_TERRACE.1,
+                    floor: 3.0,
+                },
+                Pit {
+                    min: LAKE_SHORE.0,
+                    max: LAKE_SHORE.1,
+                    floor: -2.0,
+                },
+            ],
+        }
+    }
+}
+
+impl SeaBed for Staircase {
+    fn ground_height(&self, x: f32, z: f32) -> f32 {
+        let at = Vec2::new(x, z);
+        let mut height = self.steps.first().map(|step| step.height).unwrap_or(0.0);
+        for step in &self.steps {
+            if x.abs() <= step.half && z.abs() <= step.half {
+                height = step.height;
+            }
+        }
+        self.pits
+            .iter()
+            .filter(|pit| pit.holds(at))
+            .map(|pit| pit.floor)
+            .fold(height, f32::min)
+    }
+
+    fn spill_height(&self, x: f32, z: f32) -> f32 {
+        self.ground_height(x, z)
+    }
+
+    fn texel(&self) -> Vec2 {
+        Vec2::splat(2.0 * WORLD_HALF / FIELD_CELLS as f32)
+    }
+}
+
+#[derive(Resource)]
+pub struct RiverRoute(pub SampledSpline);
+
+pub fn river_knots() -> Vec<Vec3> {
+    [
+        (122.0, -cells(46)),
+        (130.0, -70.0),
+        (116.0, 0.0),
+        (130.0, 70.0),
+        (122.0, cells(46)),
+    ]
+    .into_iter()
+    .map(|(x, z)| Vec3::new(x, RIVER_LEVEL, z))
+    .collect()
+}
+
+pub fn demo_bodies() -> WaterBodies {
+    let mut bodies = WaterBodies::default();
+
+    let mut ocean = WaterBody::new(WaterBodyId::OCEAN, WaterBodyKind::Ocean, "Ocean");
+    ocean.base_level = SEA_LEVEL;
+    ocean.bounds = (Vec2::splat(-WORLD_HALF), Vec2::splat(WORLD_HALF));
+    ocean.exclusion_zones = vec![
+        OceanExclusionZone::rect(LAKE_CROWN.0, LAKE_CROWN.1),
+        OceanExclusionZone::rect(LAKE_TERRACE.0, LAKE_TERRACE.1),
+        OceanExclusionZone::rect(LAKE_SHORE.0, LAKE_SHORE.1),
+        OceanExclusionZone::rect(RIVER_BOUNDS.0, RIVER_BOUNDS.1),
+    ];
+    bodies.insert(ocean);
+
+    for (id, name, bounds, level) in [
+        (WaterBodyId(1), "Lake Crown", LAKE_CROWN, LAKE_CROWN_LEVEL),
+        (
+            WaterBodyId(2),
+            "Lake Terrace",
+            LAKE_TERRACE,
+            LAKE_TERRACE_LEVEL,
+        ),
+        (WaterBodyId(3), "Lake Shore", LAKE_SHORE, LAKE_SHORE_LEVEL),
+    ] {
+        let mut lake = WaterBody::new(id, WaterBodyKind::LakeBasin, name);
+        lake.base_level = level;
+        lake.bounds = bounds;
+        lake.material.dye = STILL_DYE;
+        bodies.insert(lake);
+    }
+
+    let mut river = WaterBody::new(WaterBodyId(4), WaterBodyKind::RiverSpline, "Terrace River");
+    river.base_level = RIVER_LEVEL;
+    river.bounds = RIVER_BOUNDS;
+    river.material.dye = WaterDye {
+        shallow: Vec3::new(0.42, 0.72, 0.66),
+        deep: Vec3::new(0.05, 0.24, 0.30),
+        ..STILL_DYE
+    };
+    bodies.insert(river);
+
+    bodies
+}
+
+fn lake_polygon(bounds: (Vec2, Vec2)) -> Vec<Vec2> {
+    let (min, max) = bounds;
+    vec![
+        vec2(min.x, min.y),
+        vec2(max.x, min.y),
+        vec2(max.x, max.y),
+        vec2(min.x, max.y),
+    ]
+}
+
+fn bake_shapes() -> (Vec<RiverSpline>, Vec<LakeBasinShape>) {
+    let bed_knots: Vec<Vec3> = river_knots()
+        .into_iter()
+        .map(|knot| vec3(knot.x, 0.0, knot.z))
+        .collect();
+    let spec = SplineSpec::new(bed_knots);
+    let river = RiverSpline::new(
+        WaterBodyId(4),
+        spec,
+        SplineChannel::constant(RIVER_WIDTH),
+        SplineChannel::constant(RIVER_SPEED),
+        RIVER_LEVEL,
+        RIVER_LEVEL,
+    );
+    let lakes: Vec<LakeBasinShape> = [
+        (WaterBodyId(1), LAKE_CROWN, LAKE_CROWN_LEVEL),
+        (WaterBodyId(2), LAKE_TERRACE, LAKE_TERRACE_LEVEL),
+        (WaterBodyId(3), LAKE_SHORE, LAKE_SHORE_LEVEL),
+    ]
+    .into_iter()
+    .map(|(id, bounds, level)| LakeBasinShape {
+        body: id,
+        polygon: lake_polygon(bounds),
+        level,
+    })
+    .collect();
+    (vec![river], lakes)
+}
+
+#[derive(Resource)]
+pub struct DemoField {
+    pub resolution: UVec2,
+    pub bounds_min: Vec2,
+    pub size: Vec2,
+    pub heights: Vec<f32>,
+    pub spill: Vec<f32>,
+    pub depths: Vec<f32>,
+    pub surface: Arc<Vec<f32>>,
+    pub flow: Arc<Vec<Vec2>>,
+}
+
+impl DemoField {
+    pub fn bake(bed: &Staircase, bodies: &WaterBodies) -> Self {
+        let resolution = UVec2::splat(FIELD_CELLS);
+        let size = Vec2::splat(2.0 * WORLD_HALF);
+        let bounds_min = Vec2::splat(-WORLD_HALF);
+        let texel = size / resolution.as_vec2();
+        let count = resolution.x as usize * resolution.y as usize;
+        let (rivers, lakes) = bake_shapes();
+        let baked = bake_water_field(
+            WaterBakeSpec::new(bounds_min, bounds_min + size, FIELD_CELLS),
+            &rivers,
+            &lakes,
+        );
+        let ocean = bodies
+            .iter()
+            .find(|body| body.kind == WaterBodyKind::Ocean)
+            .expect("the demo sea is an ocean body");
+        let mut heights = Vec::with_capacity(count);
+        let mut spill = Vec::with_capacity(count);
+        let mut depths = Vec::with_capacity(count);
+        let mut surface = Vec::with_capacity(count);
+        let mut flow = Vec::with_capacity(count);
+        for j in 0..resolution.y {
+            for i in 0..resolution.x {
+                let at = bounds_min + (Vec2::new(i as f32, j as f32) + Vec2::splat(0.5)) * texel;
+                let ground = bed.ground_height(at.x, at.y);
+                let slot = baked.index(i, j);
+                let sea = ocean.covers(at) && !ocean.is_excluded(at);
+                let depth = if sea {
+                    (ocean.base_level - ground).max(0.0)
+                } else {
+                    0.0
+                };
+                let level = if baked.material_id[slot] != 0 {
+                    baked.height[slot]
+                } else if depth > 0.0 {
+                    ground + depth
+                } else {
+                    f32::NAN
+                };
+                heights.push(ground);
+                spill.push(bed.spill_height(at.x, at.y));
+                depths.push(depth);
+                surface.push(level);
+                flow.push(baked.flow[slot]);
+            }
+        }
+        Self {
+            resolution,
+            bounds_min,
+            size,
+            heights,
+            spill,
+            depths,
+            surface: Arc::new(surface),
+            flow: Arc::new(flow),
+        }
+    }
+
+    pub fn world_field(&self) -> WorldField {
+        WorldField {
+            bounds_min: self.bounds_min,
+            inv_size: Vec2::splat(1.0) / self.size,
+        }
+    }
+
+    fn cell_of(&self, x: f32, z: f32) -> Option<usize> {
+        let cell = (Vec2::new(x, z) - self.bounds_min) * self.resolution.as_vec2() / self.size;
+        let column = cell.x.floor() as i32;
+        let row = cell.y.floor() as i32;
+        if column < 0
+            || row < 0
+            || column >= self.resolution.x as i32
+            || row >= self.resolution.y as i32
+        {
+            return None;
+        }
+        Some(row as usize * self.resolution.x as usize + column as usize)
+    }
+
+    pub fn surface_at(&self, x: f32, z: f32) -> Option<f32> {
+        let level = self.surface.get(self.cell_of(x, z)?).copied()?;
+        if level.is_finite() { Some(level) } else { None }
+    }
+
+    pub fn flow_at(&self, x: f32, z: f32) -> Vec2 {
+        self.flow
+            .get(self.cell_of(x, z).unwrap_or(0))
+            .copied()
+            .unwrap_or(Vec2::ZERO)
+    }
+
+    pub fn water_query(&self, sea: &SeaState, baked: &BakedSwell, time: f32) -> WaterQuery {
+        let surface = self.surface.clone();
+        let flow = self.flow.clone();
+        let resolution = self.resolution;
+        let bounds_min = self.bounds_min;
+        let size = self.size;
+        let tide = sea.sea_level - sea.base_level;
+        let swells = sea.effective_swells();
+        let (swell_gain, chop_gain) = sea.effective_fft_strengths();
+        let baked_swell = baked.swell.clone();
+        let baked_chop = baked.chop.clone();
+        let use_fft = sea.fft_enabled && sea.swells_enabled && baked.swell.is_some();
+        let crest_at = move |at: Vec2| -> f32 {
+            if !use_fft {
+                return swells.height_at(at.x, at.y, time, 0.0);
+            }
+            let mut height = baked_swell
+                .as_deref()
+                .map_or(0.0, |field| field.height_at(at.x, at.y, time) * swell_gain);
+            if let Some(chop) = baked_chop.as_deref() {
+                height += chop.height_at(at.x, at.y, time) * chop_gain;
+            }
+            height
+        };
+        let mut query = WaterQuery::new();
+        query.push(move |at| {
+            let cell = (at - bounds_min) * resolution.as_vec2() / size;
+            let column = cell.x.floor() as i32;
+            let row = cell.y.floor() as i32;
+            if column < 0 || row < 0 || column >= resolution.x as i32 || row >= resolution.y as i32
+            {
+                return None;
+            }
+            let slot = row as usize * resolution.x as usize + column as usize;
+            let level = surface[slot];
+            if !level.is_finite() {
+                return None;
+            }
+            let drift = flow[slot];
+            let crest = crest_at(at);
+            let step = 0.5;
+            let east = crest_at(at + Vec2::X * step);
+            let north = crest_at(at + Vec2::Y * step);
+            Some(WaterSample {
+                surface: level + tide + crest,
+                normal: vec3((crest - east) / step, 1.0, (crest - north) / step).normalize(),
+                velocity: vec3(drift.x, 0.0, drift.y),
+                depth: 5.0,
+                body: WaterBodyId::OCEAN,
+            })
+        });
+        query
+    }
+}
+
+#[derive(Default)]
+pub struct BakedSwell {
+    swell: Option<Arc<FftSwellField>>,
+    chop: Option<Arc<FftSwellField>>,
+    baking: bool,
+}
+
+impl BakedSwell {
+    fn carry(&mut self, sea: &SeaState, baking: bool) {
+        if self.swell.is_none() || self.baking {
+            self.swell = sea.fft_swell.clone().map(Arc::new);
+            self.chop = sea.fft_chop.clone().map(Arc::new);
+        }
+        self.baking = baking;
+    }
+}
+
+#[derive(Component)]
+pub struct DemoCamera;
+
+#[derive(Component)]
+pub struct BodySurface {
+    pub id: WaterBodyId,
+    pub level: f32,
+    pub flow: Vec2,
+    pub synced: bool,
+}
+
+pub struct DemoPlugin;
+
+fn demo_sea() -> SeaState {
+    SeaState {
+        base_level: SEA_LEVEL,
+        sea_level: SEA_LEVEL,
+        ..default()
+    }
+}
+
+impl Plugin for DemoPlugin {
+    fn build(&self, app: &mut App) {
+        let staircase = Staircase::terrace();
+        let bodies = demo_bodies();
+        let field = DemoField::bake(&staircase, &bodies);
+        let route = SampledSpline::from_spec(&SplineSpec::new(river_knots()))
+            .expect("the river spline has enough knots to compile");
+        app.insert_resource(demo_sea())
+            .insert_resource(staircase)
+            .insert_resource(bodies)
+            .insert_resource(field)
+            .insert_resource(RiverRoute(route))
+            .add_systems(Startup, (spawn_terrain, spawn_body_surfaces))
+            .add_systems(
+                Update,
+                (
+                    upload_fields,
+                    sync_body_surfaces,
+                    drive_viewer,
+                    arrow_key_look,
+                )
+                    .chain(),
+            )
+            .add_observer(rig_bow_wakes)
+            .add_systems(Update, trail_bow_ripples.in_set(RippleSystems::Emit))
+            .add_systems(
+                FixedUpdate,
+                sample_demo_water.in_set(BuoyancySystems::Sample),
+            );
+    }
+}
+
+fn spawn_terrain(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    staircase: Res<Staircase>,
+    field: Res<DemoField>,
+) {
+    commands.spawn((
+        Name::new("Staircase"),
+        Mesh3d(meshes.add(heightfield_mesh(
+            &staircase,
+            TERRAIN_CELLS,
+            field.bounds_min,
+            field.size,
+        ))),
+        MeshMaterial3d(materials.add(StandardMaterial {
+            base_color: Color::srgb(0.44, 0.46, 0.38),
+            perceptual_roughness: 0.92,
+            ..default()
+        })),
+    ));
+}
+
+fn spawn_body_surfaces(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut water: ResMut<Assets<WaterMaterial>>,
+    bodies: Res<WaterBodies>,
+    field: Res<DemoField>,
+    route: Res<RiverRoute>,
+) {
+    for body in bodies.iter() {
+        let mesh = match body.kind {
+            WaterBodyKind::Ocean => continue,
+            WaterBodyKind::RiverSpline => extrude_corridor(
+                &route.0,
+                &CorridorProfile::uniform(RIVER_WIDTH * 0.5, 0.0, 1.0),
+                &CrossSection::ribbon(LAKE_CELLS),
+                &ExtrudeConfig::default(),
+                None,
+            ),
+            WaterBodyKind::LakeBasin | WaterBodyKind::CustomMesh => {
+                grid_quad(body.bounds, body.base_level, LAKE_CELLS)
+            }
+        };
+        let flow = match body.kind {
+            WaterBodyKind::RiverSpline => {
+                let mid = route
+                    .0
+                    .position_at_distance(route.0.total_length() * 0.5)
+                    .xz();
+                field.flow_at(mid.x, mid.y)
+            }
+            _ => Vec2::ZERO,
+        };
+        commands.spawn((
+            Name::new(format!("{} Surface", body.name)),
+            BodySurface {
+                id: body.id,
+                level: body.base_level,
+                flow,
+                synced: false,
+            },
+            Mesh3d(meshes.add(mesh)),
+            MeshMaterial3d(water.add(WaterMaterial::default())),
+        ));
+    }
+}
+
+fn upload_fields(
+    field: Res<DemoField>,
+    surface: Option<Res<WaterSurface>>,
+    mut water: ResMut<Assets<WaterMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+    mut uploaded: Local<bool>,
+) {
+    if *uploaded {
+        return;
+    }
+    let Some(surface) = surface else {
+        return;
+    };
+    let Some(mut material) = water.get_mut(&surface.material) else {
+        return;
+    };
+    let world = field.world_field();
+    material.extension.terrain_field = world;
+    material.extension.terrain_height = images.add(terrain_field_image(
+        field.resolution,
+        &field.heights,
+        &field.spill,
+    ));
+    material.extension.flood_field = world;
+    material.extension.flood_depth =
+        images.add(scalar_field_image(field.resolution, &field.depths));
+    *uploaded = true;
+}
+
+fn apply_body_material(material: &mut WaterMaterial, body: &WaterBodyMaterial, flow: Vec2) {
+    let extension = &mut material.extension;
+    extension.dye_settings = body.dye;
+    extension.caustics_settings = body.caustics;
+    extension.params.optics = body.optics;
+    extension.params.reflection_sphere = body.reflection_sphere;
+    extension.params.reflection_sphere_on = if body.reflection_sphere.w > 0.0 {
+        1.0
+    } else {
+        0.0
+    };
+    extension.params.wave_energy = body.waves.fft;
+    if flow.length_squared() > 0.0 {
+        extension.detail_settings.drift = flow;
+    }
+}
+
+fn sync_body_surfaces(
+    surface: Option<Res<WaterSurface>>,
+    sea: Res<SeaState>,
+    bodies: Res<WaterBodies>,
+    mut water: ResMut<Assets<WaterMaterial>>,
+    mut hulls: Query<(&mut BodySurface, &MeshMaterial3d<WaterMaterial>)>,
+) {
+    let Some(surface) = surface else {
+        return;
+    };
+    let tide = sea.sea_level - sea.base_level;
+    for (mut body, handle) in &mut hulls {
+        let Some(data) = bodies.get(body.id) else {
+            continue;
+        };
+        let level = data.base_level + tide;
+        if body.synced && (body.level - level).abs() < 1.0e-6 {
+            continue;
+        }
+        let twin = if body.synced {
+            None
+        } else {
+            water.get(&surface.material).cloned()
+        };
+        let Some(mut material) = water.get_mut(&handle.0) else {
+            continue;
+        };
+        if let Some(twin) = twin {
+            *material = twin;
+            apply_body_material(&mut material, &data.material, body.flow);
+            body.synced = true;
+        }
+        material.extension.params.water_height = level;
+        body.level = level;
+    }
+}
+
+fn sample_demo_water(
+    time: Res<Time>,
+    sea: Res<SeaState>,
+    field: Res<DemoField>,
+    bake: Option<Res<FftBakeReceiver>>,
+    mut hulls: Query<(&Buoyant, &mut BuoyancyWaterSamples, &Transform)>,
+    mut baked: Local<BakedSwell>,
+) {
+    baked.carry(&sea, bake.is_some());
+    let query = field.water_query(&sea, &baked, time.elapsed_secs());
+    for (buoyant, mut samples, transform) in &mut hulls {
+        if !buoyant.enabled {
+            continue;
+        }
+        query.sample_probes(
+            buoyant,
+            transform.translation,
+            transform.rotation,
+            &mut samples,
+        );
+    }
+}
+
+const BOW_RIPPLE_SPACING: f32 = 3.0;
+const BOW_RIPPLE_RADIUS: f32 = 2.5;
+const BOW_RIPPLE_STRENGTH_PER_METRE: f32 = 0.02;
+
+#[derive(Component, Default)]
+pub struct BowWake {
+    pub last: Option<Vec3>,
+    pub travelled: f32,
+    pub seconds: f32,
+}
+
+fn rig_bow_wakes(trigger: On<Add<Boat>>, mut commands: Commands) {
+    commands.entity(trigger.entity).insert(BowWake::default());
+}
+
+fn trail_bow_ripples(
+    time: Res<Time>,
+    mut hulls: Query<(&Transform, &mut BowWake)>,
+    mut ripples: ResMut<RippleField>,
+) {
+    let dt = time.delta_secs();
+    for (transform, mut wake) in &mut hulls {
+        let Some(last) = wake.last else {
+            wake.last = Some(transform.translation);
+            continue;
+        };
+        wake.last = Some(transform.translation);
+        wake.travelled += last.distance(transform.translation);
+        wake.seconds += dt;
+        if wake.travelled < BOW_RIPPLE_SPACING || wake.seconds <= 0.0 {
+            continue;
+        }
+        let strength = wake.travelled / wake.seconds * BOW_RIPPLE_STRENGTH_PER_METRE;
+        ripples.splash(transform.translation, strength, BOW_RIPPLE_RADIUS);
+        wake.travelled = 0.0;
+        wake.seconds = 0.0;
+    }
+}
+
+fn drive_viewer(cameras: Query<&GlobalTransform, With<DemoCamera>>, mut viewer: ResMut<SeaViewer>) {
+    let Some(camera) = cameras.iter().next() else {
+        return;
+    };
+    viewer.position = camera.translation();
+}
+
+const LOOK_RADIANS_PER_SECOND: f32 = 1.2;
+
+fn arrow_key_look(
+    time: Res<Time>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mut cameras: Query<(&mut Transform, &mut FreeCameraState), With<DemoCamera>>,
+) {
+    let mut look = Vec2::ZERO;
+    if keys.pressed(KeyCode::ArrowLeft) {
+        look.x += 1.0;
+    }
+    if keys.pressed(KeyCode::ArrowRight) {
+        look.x -= 1.0;
+    }
+    if keys.pressed(KeyCode::ArrowUp) {
+        look.y += 1.0;
+    }
+    if keys.pressed(KeyCode::ArrowDown) {
+        look.y -= 1.0;
+    }
+    if look == Vec2::ZERO {
+        return;
+    }
+    let dt = time.delta_secs().min(0.05);
+    for (mut transform, mut state) in &mut cameras {
+        state.yaw += look.x * LOOK_RADIANS_PER_SECOND * dt;
+        state.pitch =
+            (state.pitch + look.y * LOOK_RADIANS_PER_SECOND * dt).clamp(-FRAC_PI_2, FRAC_PI_2);
+        transform.rotation = Quat::from_euler(EulerRot::ZYX, 0.0, state.yaw, state.pitch);
+    }
+}
+
+fn heightfield_mesh(bed: &Staircase, cells: u32, bounds_min: Vec2, size: Vec2) -> Mesh {
+    let side = cells.max(2) as usize;
+    let step = size / (side - 1) as f32;
+    let mut positions = Vec::with_capacity(side * side);
+    let mut normals = Vec::with_capacity(side * side);
+    let mut uvs = Vec::with_capacity(side * side);
+    let mut indices = Vec::with_capacity((side - 1) * (side - 1) * 6);
+    for j in 0..side {
+        for i in 0..side {
+            let at = bounds_min + Vec2::new(i as f32, j as f32) * step;
+            let height = bed.ground_height(at.x, at.y);
+            let slope_x =
+                bed.ground_height(at.x + step.x, at.y) - bed.ground_height(at.x - step.x, at.y);
+            let slope_z =
+                bed.ground_height(at.x, at.y + step.y) - bed.ground_height(at.x, at.y - step.y);
+            positions.push([at.x, height, at.y]);
+            normals.push(
+                Vec3::new(-slope_x, 2.0 * step.x, -slope_z)
+                    .normalize_or_zero()
+                    .to_array(),
+            );
+            uvs.push([i as f32 / (side - 1) as f32, j as f32 / (side - 1) as f32]);
+        }
+    }
+    let vertex = |i: usize, j: usize| -> u32 { (j * side + i) as u32 };
+    for j in 0..side - 1 {
+        for i in 0..side - 1 {
+            indices.extend_from_slice(&[
+                vertex(i, j),
+                vertex(i, j + 1),
+                vertex(i + 1, j + 1),
+                vertex(i, j),
+                vertex(i + 1, j + 1),
+                vertex(i + 1, j),
+            ]);
+        }
+    }
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    );
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+    mesh.insert_indices(Indices::U32(indices));
+    mesh
+}
+
+fn grid_quad(bounds: (Vec2, Vec2), level: f32, cells: usize) -> Mesh {
+    let (min, max) = bounds;
+    let side = cells.max(1) + 1;
+    let span = max - min;
+    let step = span / cells.max(1) as f32;
+    let mut positions = Vec::with_capacity(side * side);
+    let normals = vec![[0.0, 1.0, 0.0]; side * side];
+    let mut uvs = Vec::with_capacity(side * side);
+    let mut indices = Vec::with_capacity(cells * cells * 6);
+    for j in 0..side {
+        for i in 0..side {
+            let at = min + vec2(i as f32 * step.x, j as f32 * step.y);
+            positions.push([at.x, level, at.y]);
+            uvs.push([i as f32 / cells as f32, j as f32 / cells as f32]);
+        }
+    }
+    let vertex = |i: usize, j: usize| -> u32 { (j * side + i) as u32 };
+    for j in 0..cells {
+        for i in 0..cells {
+            indices.extend_from_slice(&[
+                vertex(i, j),
+                vertex(i, j + 1),
+                vertex(i + 1, j + 1),
+                vertex(i, j),
+                vertex(i + 1, j + 1),
+                vertex(i + 1, j),
+            ]);
+        }
+    }
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    );
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+    mesh.insert_indices(Indices::U32(indices));
+    mesh
+}
+
+fn main() {
+    let asset_plugin = AssetPlugin {
+        file_path: asset_root(),
+        ..default()
+    };
+    let mut app = App::new();
+    app.add_plugins(DefaultPlugins.set(asset_plugin))
+        .add_plugins(ShaderKitPlugin)
+        .add_plugins(WaterKitPlugin)
+        .add_plugins(WaterPlugin)
+        .add_plugins(BoatPlugin)
+        .add_plugins(DemoPlugin)
+        .add_plugins(FreeCameraPlugin)
+        .add_plugins(MaterialPlugin::<SkyMaterial>::default())
+        .insert_resource(GlobalAmbientLight {
+            color: Color::srgb(0.6, 0.72, 0.85),
+            brightness: 260.0,
+            ..default()
+        })
+        .add_plugins(bevy_brp_extras::BrpExtrasPlugin::default());
+    register_scene_types(&mut app);
+    app.add_systems(Startup, spawn_view);
+    app.run();
+}
+
+fn register_scene_types(app: &mut App) {
+    app.register_type::<Transform>()
+        .register_type::<TransformTreeChanged>()
+        .register_type::<GlobalTransform>()
+        .register_type::<Name>()
+        .register_type::<Children>()
+        .register_type::<ChildOf>()
+        .register_type::<Visibility>()
+        .register_type::<InheritedVisibility>()
+        .register_type::<ViewVisibility>()
+        .register_type::<Aabb>()
+        .register_type::<Mesh3d>()
+        .register_type::<MeshMaterial3d<StandardMaterial>>()
+        .register_type::<GltfExtras>()
+        .register_type::<GltfSceneExtras>()
+        .register_type::<GltfSceneName>()
+        .register_type::<GltfMeshExtras>()
+        .register_type::<GltfMeshName>()
+        .register_type::<GltfMaterialExtras>()
+        .register_type::<GltfMaterialName>();
+}
+
+fn asset_root() -> String {
+    let beside_manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+    let base = bevy_shader_kit::root_base("assets").unwrap_or(beside_manifest);
+    let absolute = std::path::absolute(&base).unwrap_or(base);
+    absolute.display().to_string().replace('\\', "/")
+}
+
+fn spawn_view(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut sky_materials: ResMut<Assets<SkyMaterial>>,
+) {
+    commands.spawn((
+        Name::new("Demo Camera"),
+        Camera3d::default(),
+        Tonemapping::AcesFitted,
+        Projection::Perspective(PerspectiveProjection {
+            far: 24000.0,
+            ..default()
+        }),
+        DemoCamera,
+        FreeCamera {
+            walk_speed: 25.0,
+            run_speed: 120.0,
+            ..default()
+        },
+        Transform::from_xyz(-390.0, 215.0, 390.0).looking_at(Vec3::new(20.0, 0.0, -20.0), Vec3::Y),
+    ));
+
+    commands.spawn((
+        DirectionalLight {
+            color: Color::srgb(0.98, 0.95, 0.82),
+            shadow_maps_enabled: true,
+            ..default()
+        },
+        Transform::from_xyz(0.0, 0.0, 0.0).looking_at(Vec3::new(0.35, -0.6, -0.25), Vec3::Y),
+    ));
+
+    commands.spawn((
+        Name::new("SkyBox"),
+        Mesh3d(meshes.add(Cuboid::new(2.0, 1.0, 1.0))),
+        MeshMaterial3d(sky_materials.add(SkyMaterial {
+            base: StandardMaterial {
+                cull_mode: None,
+                ..default()
+            },
+            extension: SkyExt {
+                atmosphere: SkyAtmosphere {
+                    sun_direction: Vec3::new(-0.35, 0.6, 0.25).normalize(),
+                    ..default()
+                },
+            },
+        })),
+        Transform::from_scale(Vec3::splat(12000.0)),
+    ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::time::TimeUpdateStrategy;
+    use world_water::boat::HULL_LENGTH;
+
+    fn world() -> (Staircase, WaterBodies, DemoField) {
+        let staircase = Staircase::terrace();
+        let bodies = demo_bodies();
+        let field = DemoField::bake(&staircase, &bodies);
+        (staircase, bodies, field)
+    }
+
+    #[test]
+    fn the_terrace_steps_down_towards_the_sea() {
+        let staircase = Staircase::terrace();
+        let ground: Vec<f32> = [0.0, 80.0, 120.0, 200.0, 290.0]
+            .iter()
+            .map(|out| staircase.ground_height(*out, 40.0))
+            .collect();
+        assert_eq!(ground, vec![12.0, 7.0, 2.0, -3.0, -9.0]);
+    }
+
+    #[test]
+    fn the_pits_cut_the_lake_beds_out_of_the_steps() {
+        let staircase = Staircase::terrace();
+        assert_eq!(staircase.ground_height(0.0, 0.0), 8.0);
+        assert_eq!(staircase.ground_height(80.0, 0.0), 3.0);
+        assert_eq!(staircase.ground_height(-120.0, 0.0), -2.0);
+    }
+
+    #[test]
+    fn every_lake_floats_above_its_bed() {
+        let (_, bodies, field) = world();
+        for (centre, level) in [
+            (Vec2::ZERO, LAKE_CROWN_LEVEL),
+            (Vec2::new(80.0, 0.0), LAKE_TERRACE_LEVEL),
+            (Vec2::new(-120.0, 0.0), LAKE_SHORE_LEVEL),
+        ] {
+            let body = bodies.body_at(centre).expect("a body covers the lake");
+            assert_eq!(body.kind, WaterBodyKind::LakeBasin, "{centre}");
+            assert_eq!(body.base_level, level);
+            let surface = field
+                .surface_at(centre.x, centre.y)
+                .expect("the lake is wet");
+            assert!(
+                (surface - level).abs() < 1.0e-4,
+                "{centre} floats on its level"
+            );
+        }
+    }
+
+    #[test]
+    fn the_river_ribbon_holds_water_across_the_terrace() {
+        let (_, bodies, field) = world();
+        let on_course = Vec2::new(116.0, 0.0);
+        assert_eq!(
+            bodies.body_at(on_course).map(|b| b.kind),
+            Some(WaterBodyKind::RiverSpline)
+        );
+        let surface = field
+            .surface_at(on_course.x, on_course.y)
+            .expect("the river floats");
+        assert!((surface - RIVER_LEVEL).abs() < 1.0e-4);
+        let query = field.water_query(&demo_sea(), &BakedSwell::default(), 0.0);
+        let sample = query.sample(on_course).expect("the river is water");
+        assert!(
+            sample.velocity.length() > 0.5,
+            "the baked river carries its flow to the water query: {:?}",
+            sample.velocity
+        );
+    }
+
+    #[test]
+    fn the_hull_rides_the_swells_not_a_flat_sea() {
+        let (_, _, field) = world();
+        let sea = demo_sea();
+        let baked = BakedSwell::default();
+        let at = Vec2::new(200.0, 0.0);
+        let readings: Vec<(f32, f32, f32)> = (0..12)
+            .map(|hour| {
+                let query = field.water_query(&sea, &baked, hour as f32);
+                let stern = query.sample(at).expect("open sea");
+                let bow = query.sample(at + Vec2::Y * HULL_LENGTH).expect("open sea");
+                (
+                    stern.surface,
+                    stern.normal.y,
+                    (bow.surface - stern.surface).abs(),
+                )
+            })
+            .collect();
+        assert!(
+            readings
+                .windows(2)
+                .any(|pair| (pair[0].0 - pair[1].0).abs() > 0.05),
+            "the water a hull samples must rise and fall with the swells: {readings:?}"
+        );
+        assert!(
+            readings.iter().any(|(_, up, _)| *up < 0.9999),
+            "and the surface it samples must lean, not stand straight up: {readings:?}"
+        );
+        assert!(
+            readings.iter().any(|(_, _, keel)| *keel > 0.05),
+            "a hull as long as the pinnace must find one end above the other, or it never \
+             pitches: {readings:?}"
+        );
+    }
+
+    #[test]
+    fn the_ocean_gives_way_where_the_other_bodies_are() {
+        let (_, bodies, _) = world();
+        for at in [
+            Vec2::ZERO,
+            Vec2::new(80.0, 0.0),
+            Vec2::new(-124.0, 0.0),
+            Vec2::new(122.0, 0.0),
+        ] {
+            assert_ne!(
+                bodies.body_at(at).map(|body| body.id),
+                Some(WaterBodyId::OCEAN),
+                "{at} belongs to a body of its own"
+            );
+        }
+        assert_eq!(
+            bodies.body_at(Vec2::new(200.0, 0.0)).map(|body| body.id),
+            Some(WaterBodyId::OCEAN)
+        );
+    }
+
+    #[test]
+    fn dry_ground_never_reports_a_surface() {
+        let (_, _, field) = world();
+        assert!(
+            field.surface_at(0.0, 40.0).is_none(),
+            "the pit rim stays dry"
+        );
+        assert!(
+            field.surface_at(100.0, 60.0).is_none(),
+            "the step between lakes stays dry"
+        );
+        assert!(
+            field.surface_at(290.0, 290.0).is_some(),
+            "the outer ring is sea"
+        );
+    }
+
+    #[test]
+    fn the_open_water_around_the_terrace_never_runs_aground() {
+        let (_, _, field) = world();
+        let bend = |unit: f32| 180.0 * unit.signum() * unit.abs().powf(0.4);
+        for angle in 0..16 {
+            let theta = angle as f32 * std::f32::consts::TAU / 16.0;
+            let at = Vec2::new(bend(theta.cos()), bend(theta.sin()));
+            assert!(
+                field.surface_at(at.x, at.y).is_some(),
+                "the ring of sea outside the terrace, at {at}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_field_spans_the_whole_terrace() {
+        let (staircase, _, field) = world();
+        assert_eq!(field.heights.len(), (FIELD_CELLS * FIELD_CELLS) as usize);
+        assert_eq!(field.depths.len(), field.heights.len());
+        assert_eq!(field.world_field().bounds_min, Vec2::splat(-WORLD_HALF));
+        assert!(
+            field
+                .heights
+                .iter()
+                .zip(field.spill.iter())
+                .all(|(height, spill)| (height - spill).abs() < 1.0e-6),
+            "the terrace drains straight into the sea it sits above"
+        );
+        assert_eq!(staircase.texel() * field.resolution.as_vec2(), field.size);
+    }
+
+    #[test]
+    fn the_sea_ring_depths_ignore_the_inland_bodies() {
+        let (_, _, field) = world();
+        for at in [Vec2::ZERO, Vec2::new(80.0, 0.0), Vec2::new(-120.0, 0.0)] {
+            let slot = field.cell_of(at.x, at.y).unwrap();
+            assert!(
+                field.surface_at(at.x, at.y).is_some(),
+                "{at} is inland water"
+            );
+            assert!(
+                field.depths[slot] <= 0.0,
+                "the sea ring must not paint a surface under {at}: {}",
+                field.depths[slot]
+            );
+        }
+    }
+
+    #[test]
+    fn the_staircase_lands_on_the_terrain_grid() {
+        let staircase = Staircase::terrace();
+        for step in &staircase.steps {
+            let units = step.half / TERRAIN_STEP;
+            assert!(
+                (units - units.round()).abs() < 1.0e-4,
+                "step edge {} is a whole number of terrain cells",
+                step.half
+            );
+        }
+        for pit in &staircase.pits {
+            for edge in [pit.min.x, pit.min.y, pit.max.x, pit.max.y] {
+                let units = edge / TERRAIN_STEP;
+                assert!(
+                    (units - units.round()).abs() < 1.0e-4,
+                    "pit edge {edge} is a whole number of terrain cells"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_lake_surfaces_are_subdivided_for_waves() {
+        let mesh = grid_quad(LAKE_CROWN, LAKE_CROWN_LEVEL, LAKE_CELLS);
+        let positions = mesh
+            .attribute(Mesh::ATTRIBUTE_POSITION)
+            .expect("the lake mesh has positions");
+        assert_eq!(
+            positions.len(),
+            (LAKE_CELLS + 1) * (LAKE_CELLS + 1),
+            "a subdivided grid, not two triangles"
+        );
+    }
+
+    fn ripple_app() -> App {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<RippleField>()
+            .insert_resource(TimeUpdateStrategy::ManualDuration(
+                std::time::Duration::from_secs_f32(0.5),
+            ))
+            .add_systems(Update, trail_bow_ripples);
+        app
+    }
+
+    #[test]
+    fn a_sailing_hull_trails_a_ripple_every_few_metres() {
+        let mut app = ripple_app();
+        let hull = app
+            .world_mut()
+            .spawn((Transform::default(), BowWake::default()))
+            .id();
+        app.update();
+        assert!(
+            app.world().resource::<RippleField>().waves.is_empty(),
+            "the first frame only records where the hull started"
+        );
+
+        for step in 1..=4 {
+            app.world_mut()
+                .get_mut::<Transform>(hull)
+                .unwrap()
+                .translation = Vec3::X * (step as f32 * 2.0);
+            app.update();
+        }
+
+        let field = app.world().resource::<RippleField>();
+        assert_eq!(field.waves.len(), 2, "8 m of travel at 3 m spacing");
+        assert!(
+            field.waves.iter().all(|wave| wave.strength > 0.0),
+            "a moving hull splashes harder than nothing"
+        );
+        assert!(
+            field
+                .waves
+                .iter()
+                .all(|wave| wave.radius == BOW_RIPPLE_RADIUS),
+            "the bow ripple carries the hull radius"
+        );
+    }
+
+    #[test]
+    fn a_moored_hull_stops_trailing_ripples() {
+        let mut app = ripple_app();
+        app.world_mut()
+            .spawn((Transform::from_xyz(4.0, 0.0, 1.0), BowWake::default()));
+        for _ in 0..6 {
+            app.update();
+        }
+        assert!(
+            app.world().resource::<RippleField>().waves.is_empty(),
+            "a hull that never moves never pays out a ripple"
+        );
+    }
+}
