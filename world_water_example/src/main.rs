@@ -59,9 +59,9 @@ const LAKE_CELLS: usize = 16;
 const STILL_DYE: WaterDye = WaterDye {
     shallow: Vec3::new(0.34, 0.62, 0.46),
     deep: Vec3::new(0.04, 0.20, 0.14),
-    beers_law: 1.1,
+    beers_law: 0.3,
     depth_offset: 0.0,
-    tint_exponent: 1.0,
+    tint_exponent: 1.5,
     pad0: 0.0,
 };
 
