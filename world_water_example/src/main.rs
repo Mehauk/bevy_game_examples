@@ -6,7 +6,7 @@ use bevy::{
     asset::RenderAssetUsages,
     camera::primitives::Aabb,
     camera_controller::free_camera::{FreeCamera, FreeCameraPlugin, FreeCameraState},
-    core_pipeline::tonemapping::Tonemapping,
+    core_pipeline::{prepass::DepthPrepass, tonemapping::Tonemapping},
     gltf::{
         GltfExtras, GltfMaterialExtras, GltfMaterialName, GltfMeshExtras, GltfMeshName,
         GltfSceneExtras, GltfSceneName,
@@ -26,10 +26,10 @@ use world_water::bodies::bake::{LakeBasinShape, RiverSpline, WaterBakeSpec, bake
 use world_water::buoyancy::{BuoyancySystems, BuoyancyWaterSamples, Buoyant};
 use world_water::ripples::{RippleField, RippleSystems};
 use world_water::{
-    FftBakeReceiver, FftSwellField, OceanExclusionZone, SeaBed, SeaState, SeaViewer, WaterBodies,
-    WaterBody, WaterBodyId, WaterBodyKind, WaterBodyMaterial, WaterDye, WaterKitPlugin,
-    WaterMaterial, WaterPlugin, WaterQuery, WaterSample, WaterSurface, scalar_field_image,
-    terrain_field_image,
+    FftBakeReceiver, FftSwellField, OceanExclusionZone, SeaBed, SeaState, SeaViewer,
+    UnderwaterPostProcess, WaterBodies, WaterBody, WaterBodyId, WaterBodyKind, WaterBodyMaterial,
+    WaterDye, WaterKitPlugin, WaterMaterial, WaterPlugin, WaterQuery, WaterSample, WaterSurface,
+    scalar_field_image, terrain_field_image,
 };
 
 pub const WORLD_HALF: f32 = 300.0;
@@ -270,6 +270,8 @@ pub struct DemoField {
     pub depths: Vec<f32>,
     pub surface: Arc<Vec<f32>>,
     pub flow: Arc<Vec<Vec2>>,
+    pub water_depths: Arc<Vec<f32>>,
+    pub body_ids: Arc<Vec<WaterBodyId>>,
 }
 
 impl DemoField {
@@ -294,6 +296,8 @@ impl DemoField {
         let mut depths = Vec::with_capacity(count);
         let mut surface = Vec::with_capacity(count);
         let mut flow = Vec::with_capacity(count);
+        let mut water_depths = Vec::with_capacity(count);
+        let mut body_ids = Vec::with_capacity(count);
         for j in 0..resolution.y {
             for i in 0..resolution.x {
                 let at = bounds_min + (Vec2::new(i as f32, j as f32) + Vec2::splat(0.5)) * texel;
@@ -317,6 +321,17 @@ impl DemoField {
                 depths.push(depth);
                 surface.push(level);
                 flow.push(baked.flow[slot]);
+                water_depths.push(if level.is_finite() {
+                    (level - ground).max(0.0)
+                } else {
+                    0.0
+                });
+                body_ids.push(
+                    bodies
+                        .body_at(at)
+                        .map(|body| body.id)
+                        .unwrap_or(WaterBodyId::OCEAN),
+                );
             }
         }
         Self {
@@ -328,6 +343,8 @@ impl DemoField {
             depths,
             surface: Arc::new(surface),
             flow: Arc::new(flow),
+            water_depths: Arc::new(water_depths),
+            body_ids: Arc::new(body_ids),
         }
     }
 
@@ -367,6 +384,8 @@ impl DemoField {
     pub fn water_query(&self, sea: &SeaState, baked: &BakedSwell, time: f32) -> WaterQuery {
         let surface = self.surface.clone();
         let flow = self.flow.clone();
+        let depths = self.water_depths.clone();
+        let body_ids = self.body_ids.clone();
         let resolution = self.resolution;
         let bounds_min = self.bounds_min;
         let size = self.size;
@@ -402,17 +421,27 @@ impl DemoField {
             if !level.is_finite() {
                 return None;
             }
+            let body = body_ids[slot];
+            let open_sea = body == WaterBodyId::OCEAN;
             let drift = flow[slot];
-            let crest = crest_at(at);
+            let crest = if open_sea { crest_at(at) } else { 0.0 };
             let step = 0.5;
-            let east = crest_at(at + Vec2::X * step);
-            let north = crest_at(at + Vec2::Y * step);
+            let east = if open_sea {
+                crest_at(at + Vec2::X * step)
+            } else {
+                0.0
+            };
+            let north = if open_sea {
+                crest_at(at + Vec2::Y * step)
+            } else {
+                0.0
+            };
             Some(WaterSample {
                 surface: level + tide + crest,
                 normal: vec3((crest - east) / step, 1.0, (crest - north) / step).normalize(),
                 velocity: vec3(drift.x, 0.0, drift.y),
-                depth: 5.0,
-                body: WaterBodyId::OCEAN,
+                depth: depths[slot],
+                body,
             })
         });
         query
@@ -444,7 +473,6 @@ pub struct BodySurface {
     pub id: WaterBodyId,
     pub level: f32,
     pub flow: Vec2,
-    pub synced: bool,
 }
 
 pub struct DemoPlugin;
@@ -476,6 +504,7 @@ impl Plugin for DemoPlugin {
                     upload_fields,
                     sync_body_surfaces,
                     drive_viewer,
+                    drive_underwater_post,
                     arrow_key_look,
                 )
                     .chain(),
@@ -550,10 +579,10 @@ fn spawn_body_surfaces(
                 id: body.id,
                 level: body.base_level,
                 flow,
-                synced: false,
             },
             Mesh3d(meshes.add(mesh)),
             MeshMaterial3d(water.add(WaterMaterial::default())),
+            NotShadowCaster,
         ));
     }
 }
@@ -571,19 +600,22 @@ fn upload_fields(
     let Some(surface) = surface else {
         return;
     };
-    let Some(mut material) = water.get_mut(&surface.material) else {
-        return;
-    };
     let world = field.world_field();
-    material.extension.terrain_field = world;
-    material.extension.terrain_height = images.add(terrain_field_image(
+    let terrain = images.add(terrain_field_image(
         field.resolution,
         &field.heights,
         &field.spill,
     ));
-    material.extension.flood_field = world;
-    material.extension.flood_depth =
-        images.add(scalar_field_image(field.resolution, &field.depths));
+    let flood = images.add(scalar_field_image(field.resolution, &field.depths));
+    for handle in surface.all() {
+        let Some(mut material) = water.get_mut(handle) else {
+            continue;
+        };
+        material.extension.terrain_field = world;
+        material.extension.terrain_height = terrain.clone();
+        material.extension.flood_field = world;
+        material.extension.flood_depth = flood.clone();
+    }
     *uploaded = true;
 }
 
@@ -598,7 +630,30 @@ fn apply_body_material(material: &mut WaterMaterial, body: &WaterBodyMaterial, f
     } else {
         0.0
     };
-    extension.params.wave_energy = body.waves.fft;
+    extension.params.wave_energy *= body.waves.fft;
+    extension.fft_params.swell_strength *= body.waves.fft;
+    extension.fft_params.chop_strength *= body.waves.fft;
+    for wave in extension
+        .swells
+        .waves
+        .iter_mut()
+        .take(extension.swells.count as usize)
+    {
+        wave.amplitude *= body.waves.gerstner;
+        wave.steepness *= body.waves.gerstner;
+    }
+    extension.detail_settings.normal_gain = body.waves.fbm_amplitude;
+    extension.detail_settings.detail_scale = body.waves.fbm_frequency;
+    extension.detail_settings.flow_speed = body.waves.fbm_speed;
+    let overrides = body.overrides;
+    let base = &mut material.base;
+    if overrides.transparency < 1.0 {
+        base.alpha_mode = AlphaMode::Blend;
+    }
+    base.base_color.set_alpha(overrides.transparency);
+    base.reflectance = (base.reflectance * overrides.reflection).min(overrides.fresnel_limit);
+    base.perceptual_roughness =
+        (base.perceptual_roughness * overrides.roughness_scale).clamp(0.0, 1.0);
     if flow.length_squared() > 0.0 {
         extension.detail_settings.drift = flow;
     }
@@ -614,28 +669,20 @@ fn sync_body_surfaces(
     let Some(surface) = surface else {
         return;
     };
+    let Some(twin) = water.get(&surface.material).cloned() else {
+        return;
+    };
     let tide = sea.sea_level - sea.base_level;
     for (mut body, handle) in &mut hulls {
         let Some(data) = bodies.get(body.id) else {
             continue;
         };
-        let level = data.base_level + tide;
-        if body.synced && (body.level - level).abs() < 1.0e-6 {
-            continue;
-        }
-        let twin = if body.synced {
-            None
-        } else {
-            water.get(&surface.material).cloned()
-        };
         let Some(mut material) = water.get_mut(&handle.0) else {
             continue;
         };
-        if let Some(twin) = twin {
-            *material = twin;
-            apply_body_material(&mut material, &data.material, body.flow);
-            body.synced = true;
-        }
+        *material = twin.clone();
+        apply_body_material(&mut material, &data.material, body.flow);
+        let level = data.base_level + tide;
         material.extension.params.water_height = level;
         body.level = level;
     }
@@ -708,6 +755,51 @@ fn drive_viewer(cameras: Query<&GlobalTransform, With<DemoCamera>>, mut viewer: 
         return;
     };
     viewer.position = camera.translation();
+}
+
+fn drive_underwater_post(
+    time: Res<Time>,
+    sea: Res<SeaState>,
+    field: Res<DemoField>,
+    bodies: Res<WaterBodies>,
+    bake: Option<Res<FftBakeReceiver>>,
+    cameras: Query<&GlobalTransform, With<DemoCamera>>,
+    mut post: Query<&mut UnderwaterPostProcess, With<DemoCamera>>,
+    mut baked: Local<BakedSwell>,
+) {
+    let (Some(camera), Some(mut settings)) = (cameras.iter().next(), post.iter_mut().next()) else {
+        return;
+    };
+    let camera_at = camera.translation();
+    let at = camera_at.xz();
+    baked.carry(&sea, bake.is_some());
+    let query = field.water_query(&sea, &baked, time.elapsed_secs());
+    settings.time = time.elapsed_secs();
+    settings.swells = sea.effective_swells();
+    let Some(sample) = query.sample(at) else {
+        settings.enabled = 0;
+        return;
+    };
+    let tide = sea.sea_level - sea.base_level;
+    let still = field.surface_at(at.x, at.y).unwrap_or(sea.sea_level) + tide;
+    settings.water_height = still;
+    settings.optics = match bodies.get(sample.body) {
+        Some(body) if body.kind != WaterBodyKind::Ocean => body.material.optics,
+        _ => sea.optics,
+    };
+    settings.fft_swell_height = sample.surface - still;
+    settings.fft_swell_slope = if sample.normal.y > 1.0e-6 {
+        vec2(-sample.normal.x, -sample.normal.z) / sample.normal.y
+    } else {
+        Vec2::ZERO
+    };
+    settings.fft_on = u32::from(
+        sample.body == WaterBodyId::OCEAN
+            && sea.fft_enabled
+            && sea.swells_enabled
+            && baked.swell.is_some(),
+    ) as f32;
+    settings.enabled = u32::from(camera_at.y < sample.surface);
 }
 
 const LOOK_RADIANS_PER_SECOND: f32 = 1.2;
@@ -906,7 +998,9 @@ fn spawn_view(
             far: 24000.0,
             ..default()
         }),
+        DepthPrepass,
         DemoCamera,
+        UnderwaterPostProcess::default(),
         FreeCamera {
             walk_speed: 25.0,
             run_speed: 120.0,
@@ -949,6 +1043,10 @@ mod tests {
     use super::*;
     use bevy::time::TimeUpdateStrategy;
     use world_water::boat::HULL_LENGTH;
+    use world_water::{
+        BodyOverrideChannels, FftWaterParams, SwellSet, SwellWave, WaterMaterialExt, WaterParams,
+        WaveSpectrumWeights,
+    };
 
     fn world() -> (Staircase, WaterBodies, DemoField) {
         let staircase = Staircase::terrace();
@@ -1071,6 +1169,220 @@ mod tests {
             bodies.body_at(Vec2::new(200.0, 0.0)).map(|body| body.id),
             Some(WaterBodyId::OCEAN)
         );
+    }
+
+    #[test]
+    fn an_inland_sample_reports_its_own_body_and_depth() {
+        let (staircase, _, field) = world();
+        let query = field.water_query(&demo_sea(), &BakedSwell::default(), 0.0);
+        let lake = Vec2::ZERO;
+        let sample = query.sample(lake).expect("the crown lake is water");
+        assert_eq!(sample.body, WaterBodyId(1));
+        let bed = staircase.ground_height(lake.x, lake.y);
+        assert!(
+            (sample.depth - (LAKE_CROWN_LEVEL - bed)).abs() < 0.25,
+            "the crown lake is shallow fill, not a borrowed sea depth: {}",
+            sample.depth
+        );
+        assert!(
+            (sample.surface - LAKE_CROWN_LEVEL).abs() < 1.0e-4,
+            "no ocean swell rides a mountain lake: {}",
+            sample.surface
+        );
+        assert_eq!(sample.normal, Vec3::Y);
+        let open = query.sample(Vec2::new(200.0, 0.0)).expect("open sea");
+        assert_eq!(open.body, WaterBodyId::OCEAN);
+        assert!(
+            (open.depth - (SEA_LEVEL - staircase.ground_height(200.0, 0.0))).abs() < 0.25,
+            "the sea samples its own depth: {}",
+            open.depth
+        );
+    }
+
+    #[test]
+    fn a_body_surface_replays_the_sea_material_every_frame() {
+        let mut bodies = demo_bodies();
+        bodies
+            .get_mut(WaterBodyId(1))
+            .expect("the crown lake")
+            .material
+            .waves = WaveSpectrumWeights {
+            gerstner: 0.5,
+            fft: 0.5,
+            fbm_amplitude: 0.1,
+            fbm_frequency: 0.2,
+            fbm_speed: 0.3,
+            ..default()
+        };
+        bodies
+            .get_mut(WaterBodyId(1))
+            .expect("the crown lake")
+            .material
+            .overrides = BodyOverrideChannels {
+            reflection: 0.5,
+            roughness_scale: 2.0,
+            ..default()
+        };
+        let mut swells = SwellSet::default();
+        swells.count = 1;
+        swells.waves[0] = SwellWave {
+            direction: Vec2::X,
+            amplitude: 2.0,
+            wavelength: 60.0,
+            speed: 1.0,
+            steepness: 0.6,
+            pad0: 0.0,
+            pad1: 0.0,
+        };
+        let mut water = Assets::<WaterMaterial>::default();
+        let sea_material = water.add(WaterMaterial {
+            base: StandardMaterial {
+                reflectance: 0.4,
+                ..default()
+            },
+            extension: WaterMaterialExt {
+                params: WaterParams {
+                    wave_energy: 2.0,
+                    ..default()
+                },
+                swells,
+                fft_params: FftWaterParams {
+                    swell_strength: 0.8,
+                    ..default()
+                },
+                ..default()
+            },
+        });
+        let body_material = water.add(WaterMaterial::default());
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(bodies)
+            .insert_resource(demo_sea())
+            .insert_resource(WaterSurface {
+                material: sea_material.clone(),
+                ring_materials: vec![],
+            })
+            .insert_resource(water)
+            .add_systems(Update, sync_body_surfaces);
+        app.world_mut().spawn((
+            BodySurface {
+                id: WaterBodyId(1),
+                level: 0.0,
+                flow: Vec2::ZERO,
+            },
+            MeshMaterial3d(body_material.clone()),
+        ));
+        app.update();
+
+        let synced = {
+            let materials = app.world().resource::<Assets<WaterMaterial>>();
+            let sea = materials.get(&sea_material).unwrap();
+            let want = (sea.base.perceptual_roughness * 2.0).clamp(0.0, 1.0);
+            let material = materials.get(&body_material).unwrap();
+            assert!(
+                (material.extension.swells.waves[0].amplitude - 1.0).abs() < 1.0e-6,
+                "the gerstner weight scales the swell set"
+            );
+            assert!(
+                (material.extension.swells.waves[0].steepness - 0.3).abs() < 1.0e-6,
+                "and its steepness with it"
+            );
+            assert!(
+                (material.extension.params.wave_energy - 1.0).abs() < 1.0e-6,
+                "the fft weight scales the sea's own energy, not replaces it"
+            );
+            assert!(
+                (material.extension.fft_params.swell_strength - 0.4).abs() < 1.0e-6,
+                "and the baked fft strengths"
+            );
+            assert!(
+                (material.extension.detail_settings.normal_gain - 0.1).abs() < 1.0e-6
+                    && (material.extension.detail_settings.detail_scale - 0.2).abs() < 1.0e-6
+                    && (material.extension.detail_settings.flow_speed - 0.3).abs() < 1.0e-6,
+                "the fbm weights drive the detail layer"
+            );
+            assert!(
+                (material.base.reflectance - 0.2).abs() < 1.0e-6
+                    && (material.base.perceptual_roughness - want).abs() < 1.0e-6,
+                "the override channels reach the base material"
+            );
+            assert!((material.extension.params.water_height - LAKE_CROWN_LEVEL).abs() < 1.0e-6);
+            material.clone()
+        };
+        assert_eq!(synced.extension.params.time, 0.0);
+
+        app.world_mut()
+            .resource_mut::<Assets<WaterMaterial>>()
+            .get_mut(&sea_material)
+            .expect("the sea material")
+            .extension
+            .params
+            .time = 7.0;
+        app.update();
+
+        let material = app
+            .world()
+            .resource::<Assets<WaterMaterial>>()
+            .get(&body_material)
+            .expect("the body material");
+        assert!(
+            (material.extension.params.time - 7.0).abs() < 1.0e-6,
+            "an inland surface keeps replaying the sea material, it does not freeze at frame one"
+        );
+    }
+
+    #[test]
+    fn diving_the_camera_under_the_sea_turns_on_the_post_process() {
+        let (_, bodies, field) = world();
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(bodies)
+            .insert_resource(field)
+            .insert_resource(demo_sea())
+            .add_systems(Update, drive_underwater_post);
+        let camera = app
+            .world_mut()
+            .spawn((
+                DemoCamera,
+                UnderwaterPostProcess::default(),
+                Transform::from_xyz(200.0, 5.0, 0.0),
+                GlobalTransform::from_xyz(200.0, 5.0, 0.0),
+            ))
+            .id();
+        app.update();
+        assert_eq!(
+            app.world()
+                .get::<UnderwaterPostProcess>(camera)
+                .expect("the camera carries the post process")
+                .enabled,
+            0,
+            "a camera above the sea stays dry"
+        );
+
+        app.world_mut()
+            .get_mut::<Transform>(camera)
+            .expect("the camera")
+            .translation
+            .y = -1.0;
+        *app.world_mut()
+            .get_mut::<GlobalTransform>(camera)
+            .expect("the camera") = GlobalTransform::from_xyz(200.0, -1.0, 0.0);
+        app.update();
+
+        let post = app
+            .world()
+            .get::<UnderwaterPostProcess>(camera)
+            .expect("the camera carries the post process");
+        assert_eq!(
+            post.enabled, 1,
+            "a camera under the surface goes underwater"
+        );
+        assert!(
+            (post.water_height - SEA_LEVEL).abs() < 1.0e-6,
+            "the still sea level drives the meniscus: {}",
+            post.water_height
+        );
+        assert_eq!(post.fft_on, 0.0, "no baked fft means no fft meniscus");
     }
 
     #[test]
