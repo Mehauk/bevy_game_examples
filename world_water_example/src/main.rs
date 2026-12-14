@@ -21,15 +21,15 @@ use bevy_splines::{
     CorridorProfile, CrossSection, ExtrudeConfig, SampledSpline, SplineChannel, SplineSpec,
     extrude_corridor,
 };
-use world_water::boat::{Boat, BoatPlugin};
+use world_water::boat::{Boat, BoatPlugin, HULL_LENGTH};
 use world_water::bodies::bake::{LakeBasinShape, RiverSpline, WaterBakeSpec, bake_water_field};
 use world_water::buoyancy::{BuoyancySystems, BuoyancyWaterSamples, Buoyant};
 use world_water::ripples::{RippleField, RippleSystems};
 use world_water::{
-    FftBakeReceiver, FftSwellField, OceanExclusionZone, RippleSet, SeaBed, SeaState, SeaViewer,
-    UnderwaterPostProcess, WakeSet, WaterBodies, WaterBody, WaterBodyId, WaterBodyKind,
-    WaterBodyMaterial, WaterDye, WaterKitPlugin, WaterMaterial, WaterPlugin, WaterQuery,
-    WaterSample, WaterSurface, scalar_field_image, shore_vert_damp, terrain_field_image,
+    FftBakeReceiver, FftSwellField, OceanExclusionZone, SeaBed, SeaState, SeaViewer,
+    UnderwaterPostProcess, WaterBodies, WaterBody, WaterBodyId, WaterBodyKind, WaterBodyMaterial,
+    WaterDye, WaterKitPlugin, WaterMaterial, WaterPlugin, WaterQuery, WaterSample, WaterSurface,
+    WaveSpectrumWeights, scalar_field_image, shore_vert_damp, terrain_field_image,
 };
 
 pub const WORLD_HALF: f32 = 300.0;
@@ -63,6 +63,17 @@ const STILL_DYE: WaterDye = WaterDye {
     depth_offset: 0.0,
     tint_exponent: 1.0,
     pad0: 0.0,
+};
+
+const CALM_INLAND_WAVES: WaveSpectrumWeights = WaveSpectrumWeights {
+    gerstner: 0.0,
+    fft: 0.0,
+    fbm_amplitude: 0.06,
+    fbm_frequency: 0.35,
+    fbm_speed: 0.6,
+    pad0: 0.0,
+    pad1: 0.0,
+    pad2: 0.0,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -211,12 +222,14 @@ pub fn demo_bodies() -> WaterBodies {
         lake.base_level = level;
         lake.bounds = bounds;
         lake.material.dye = STILL_DYE;
+        lake.material.waves = CALM_INLAND_WAVES;
         bodies.insert(lake);
     }
 
     let mut river = WaterBody::new(WaterBodyId(4), WaterBodyKind::RiverSpline, "Terrace River");
     river.base_level = RIVER_LEVEL;
     river.bounds = RIVER_BOUNDS;
+    river.material.waves = CALM_INLAND_WAVES;
     river.material.dye = WaterDye {
         shallow: Vec3::new(0.42, 0.72, 0.66),
         deep: Vec3::new(0.05, 0.24, 0.30),
@@ -660,6 +673,7 @@ fn apply_body_material(material: &mut WaterMaterial, body: &WaterBodyMaterial, f
     let base = &mut material.base;
     if overrides.transparency < 1.0 {
         base.alpha_mode = AlphaMode::Blend;
+        base.specular_transmission = 0.0;
     }
     base.base_color.set_alpha(overrides.transparency);
     base.reflectance = (base.reflectance * overrides.reflection).min(overrides.fresnel_limit);
@@ -693,8 +707,6 @@ fn sync_body_surfaces(
         };
         *material = twin.clone();
         material.extension.params.ocean_body = 0.0;
-        material.extension.waves = RippleSet::default();
-        material.extension.wakes = WakeSet::default();
         apply_body_material(&mut material, &data.material, body.flow);
         let level = data.base_level + tide;
         material.extension.params.water_height = level;
@@ -741,6 +753,7 @@ fn sample_demo_water(
 const BOW_RIPPLE_SPACING: f32 = 3.0;
 const BOW_RIPPLE_RADIUS: f32 = 2.5;
 const BOW_RIPPLE_STRENGTH_PER_METRE: f32 = 0.02;
+const BOW_OFFSET: Vec3 = Vec3::new(0.0, 0.0, HULL_LENGTH * 0.5);
 
 #[derive(Component, Default)]
 pub struct BowWake {
@@ -760,18 +773,19 @@ fn trail_bow_ripples(
 ) {
     let dt = time.delta_secs();
     for (transform, mut wake) in &mut hulls {
+        let bow = transform.transform_point(BOW_OFFSET);
         let Some(last) = wake.last else {
-            wake.last = Some(transform.translation);
+            wake.last = Some(bow);
             continue;
         };
-        wake.last = Some(transform.translation);
-        wake.travelled += last.distance(transform.translation);
+        wake.last = Some(bow);
+        wake.travelled += last.distance(bow);
         wake.seconds += dt;
         if wake.travelled < BOW_RIPPLE_SPACING || wake.seconds <= 0.0 {
             continue;
         }
         let strength = wake.travelled / wake.seconds * BOW_RIPPLE_STRENGTH_PER_METRE;
-        ripples.splash(transform.translation, strength, BOW_RIPPLE_RADIUS);
+        ripples.splash(bow, strength, BOW_RIPPLE_RADIUS);
         wake.travelled = 0.0;
         wake.seconds = 0.0;
     }
@@ -790,10 +804,12 @@ fn drive_underwater_post(
     field: Res<DemoField>,
     bodies: Res<WaterBodies>,
     shared: Res<DemoWaterQuery>,
-    cameras: Query<&GlobalTransform, With<DemoCamera>>,
+    cameras: Query<(&GlobalTransform, Option<&Projection>), With<DemoCamera>>,
     mut post: Query<&mut UnderwaterPostProcess, With<DemoCamera>>,
 ) {
-    let (Some(camera), Some(mut settings)) = (cameras.iter().next(), post.iter_mut().next()) else {
+    let (Some((camera, projection)), Some(mut settings)) =
+        (cameras.iter().next(), post.iter_mut().next())
+    else {
         return;
     };
     let camera_at = camera.translation();
@@ -823,7 +839,15 @@ fn drive_underwater_post(
             && sea.swells_enabled
             && shared.fft_live,
     ) as f32;
-    settings.enabled = u32::from(camera_at.y < sample.surface);
+    let near_half_height = projection
+        .map(|projection| match projection {
+            Projection::Perspective(perspective) => perspective.near * (perspective.fov * 0.5).tan(),
+            _ => 0.0,
+        })
+        .unwrap_or(0.0);
+    settings.enabled = u32::from(
+        camera_at.y < sample.surface + near_half_height + settings.meniscus_thickness,
+    );
 }
 
 const LOOK_RADIANS_PER_SECOND: f32 = 1.2;
@@ -1066,10 +1090,9 @@ fn spawn_view(
 mod tests {
     use super::*;
     use bevy::time::TimeUpdateStrategy;
-    use world_water::boat::HULL_LENGTH;
     use world_water::{
-        BodyOverrideChannels, FftWaterParams, SwellSet, SwellWave, WaterMaterialExt, WaterParams,
-        WaveSpectrumWeights,
+        BodyOverrideChannels, FftWaterParams, RippleSet, SwellSet, SwellWave, WakeSet,
+        WaterMaterialExt, WaterParams, WaveSpectrumWeights,
     };
 
     fn world() -> (Staircase, WaterBodies, DemoField) {
@@ -1356,6 +1379,64 @@ mod tests {
     }
 
     #[test]
+    fn inland_bodies_carry_no_ocean_swells_but_do_carry_ripples() {
+        let bodies = demo_bodies();
+        for id in [WaterBodyId(1), WaterBodyId(2), WaterBodyId(3), WaterBodyId(4)] {
+            let waves = bodies.get(id).expect("a demo body").material.waves;
+            assert_eq!(waves.fft, 0.0, "an inland body never borrows the ocean fft");
+            assert_eq!(waves.gerstner, 0.0, "an inland body never borrows the ocean swells");
+        }
+        assert!(
+            bodies.get(WaterBodyId::OCEAN).expect("the ocean").material.waves.fft > 0.0,
+            "the ocean keeps its swells"
+        );
+
+        let mut water = Assets::<WaterMaterial>::default();
+        let sea_material = water.add(WaterMaterial {
+            extension: WaterMaterialExt {
+                waves: RippleSet { count: 1, ..default() },
+                wakes: WakeSet { surge_count: 2, ..default() },
+                ..default()
+            },
+            ..default()
+        });
+        let body_material = water.add(WaterMaterial::default());
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(bodies)
+            .insert_resource(demo_sea())
+            .insert_resource(WaterSurface {
+                material: sea_material.clone(),
+                ring_materials: vec![],
+            })
+            .insert_resource(water)
+            .add_systems(Update, sync_body_surfaces);
+        app.world_mut().spawn((
+            BodySurface {
+                id: WaterBodyId(1),
+                level: 0.0,
+                flow: Vec2::ZERO,
+            },
+            MeshMaterial3d(body_material.clone()),
+        ));
+        app.update();
+
+        let material = app
+            .world()
+            .resource::<Assets<WaterMaterial>>()
+            .get(&body_material)
+            .expect("the body material");
+        assert_eq!(
+            material.extension.waves.count, 1,
+            "a splash in a lake shows on that lake"
+        );
+        assert_eq!(
+            material.extension.wakes.surge_count, 2,
+            "a wake in a lake shows on that lake"
+        );
+    }
+
+    #[test]
     fn diving_the_camera_under_the_sea_turns_on_the_post_process() {
         let (_, bodies, field) = world();
         let mut app = App::new();
@@ -1491,6 +1572,27 @@ mod tests {
     }
 
     #[test]
+    fn the_ocean_yields_to_lake_shore() {
+        let staircase = Staircase::terrace();
+        let sea = SeaState::default();
+        let reach = sea.sea_level + sea.tide_amplitude + sea.max_crest_height();
+        let (min, max) = LAKE_SHORE;
+        for at in [
+            min,
+            max,
+            vec2(min.x, max.y),
+            vec2(max.x, min.y),
+            (min + max) * 0.5,
+        ] {
+            assert!(
+                staircase.spill_height(at.x, at.y) > reach,
+                "the ocean clipmap would render through Lake Shore at {at}: rim {}, reach {reach}",
+                staircase.spill_height(at.x, at.y),
+            );
+        }
+    }
+
+    #[test]
     fn the_staircase_lands_on_the_terrain_grid() {
         let staircase = Staircase::terrace();
         for step in &staircase.steps {
@@ -1569,6 +1671,13 @@ mod tests {
                 .iter()
                 .all(|wave| wave.radius == BOW_RIPPLE_RADIUS),
             "the bow ripple carries the hull radius"
+        );
+        assert!(
+            field
+                .waves
+                .iter()
+                .all(|wave| (wave.origin.y - BOW_OFFSET.z).abs() < 1.0e-5),
+            "ripples trail the bow, not the hull centre"
         );
     }
 
