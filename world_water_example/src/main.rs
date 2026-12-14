@@ -26,10 +26,10 @@ use world_water::bodies::bake::{LakeBasinShape, RiverSpline, WaterBakeSpec, bake
 use world_water::buoyancy::{BuoyancySystems, BuoyancyWaterSamples, Buoyant};
 use world_water::ripples::{RippleField, RippleSystems};
 use world_water::{
-    FftBakeReceiver, FftSwellField, OceanExclusionZone, SeaBed, SeaState, SeaViewer,
-    UnderwaterPostProcess, WaterBodies, WaterBody, WaterBodyId, WaterBodyKind, WaterBodyMaterial,
-    WaterDye, WaterKitPlugin, WaterMaterial, WaterPlugin, WaterQuery, WaterSample, WaterSurface,
-    scalar_field_image, terrain_field_image,
+    FftBakeReceiver, FftSwellField, OceanExclusionZone, RippleSet, SeaBed, SeaState, SeaViewer,
+    UnderwaterPostProcess, WakeSet, WaterBodies, WaterBody, WaterBodyId, WaterBodyKind,
+    WaterBodyMaterial, WaterDye, WaterKitPlugin, WaterMaterial, WaterPlugin, WaterQuery,
+    WaterSample, WaterSurface, scalar_field_image, shore_vert_damp, terrain_field_image,
 };
 
 pub const WORLD_HALF: f32 = 300.0;
@@ -153,7 +153,13 @@ impl SeaBed for Staircase {
     }
 
     fn spill_height(&self, x: f32, z: f32) -> f32 {
-        self.ground_height(x, z)
+        let mut height = self.steps.first().map(|step| step.height).unwrap_or(0.0);
+        for step in &self.steps {
+            if x.abs() <= step.half && z.abs() <= step.half {
+                height = step.height;
+            }
+        }
+        height
     }
 
     fn texel(&self) -> Vec2 {
@@ -395,15 +401,17 @@ impl DemoField {
         let baked_swell = baked.swell.clone();
         let baked_chop = baked.chop.clone();
         let use_fft = sea.fft_enabled && sea.swells_enabled && baked.swell.is_some();
+        let coast = sea.coast_uniform();
+        let coast_on = sea.coast_enabled;
         let crest_at = move |at: Vec2| -> f32 {
             if !use_fft {
                 return swells.height_at(at.x, at.y, time, 0.0);
             }
             let mut height = baked_swell
                 .as_deref()
-                .map_or(0.0, |field| field.height_at(at.x, at.y, time) * swell_gain);
+                .map_or(0.0, |field| field.height_at(at.x, at.y, time, swell_gain));
             if let Some(chop) = baked_chop.as_deref() {
-                height += chop.height_at(at.x, at.y, time) * chop_gain;
+                height += chop.height_at(at.x, at.y, time, chop_gain);
             }
             height
         };
@@ -424,18 +432,19 @@ impl DemoField {
             let body = body_ids[slot];
             let open_sea = body == WaterBodyId::OCEAN;
             let drift = flow[slot];
-            let crest = if open_sea { crest_at(at) } else { 0.0 };
+            let damp = if open_sea {
+                if coast_on {
+                    coast.vert_damp(depths[slot])
+                } else {
+                    shore_vert_damp(depths[slot])
+                }
+            } else {
+                0.0
+            };
+            let crest = crest_at(at) * damp;
             let step = 0.5;
-            let east = if open_sea {
-                crest_at(at + Vec2::X * step)
-            } else {
-                0.0
-            };
-            let north = if open_sea {
-                crest_at(at + Vec2::Y * step)
-            } else {
-                0.0
-            };
+            let east = crest_at(at + Vec2::X * step) * damp;
+            let north = crest_at(at + Vec2::Y * step) * damp;
             Some(WaterSample {
                 surface: level + tide + crest,
                 normal: vec3((crest - east) / step, 1.0, (crest - north) / step).normalize(),
@@ -457,7 +466,7 @@ pub struct BakedSwell {
 
 impl BakedSwell {
     fn carry(&mut self, sea: &SeaState, baking: bool) {
-        if self.swell.is_none() || self.baking {
+        if self.swell.is_none() || baking || self.baking {
             self.swell = sea.fft_swell.clone().map(Arc::new);
             self.chop = sea.fft_chop.clone().map(Arc::new);
         }
@@ -497,10 +506,12 @@ impl Plugin for DemoPlugin {
             .insert_resource(bodies)
             .insert_resource(field)
             .insert_resource(RiverRoute(route))
+            .insert_resource(DemoWaterQuery::default())
             .add_systems(Startup, (spawn_terrain, spawn_body_surfaces))
             .add_systems(
                 Update,
                 (
+                    rebuild_demo_water_query,
                     upload_fields,
                     sync_body_surfaces,
                     drive_viewer,
@@ -681,6 +692,9 @@ fn sync_body_surfaces(
             continue;
         };
         *material = twin.clone();
+        material.extension.params.ocean_body = 0.0;
+        material.extension.waves = RippleSet::default();
+        material.extension.wakes = WakeSet::default();
         apply_body_material(&mut material, &data.material, body.flow);
         let level = data.base_level + tide;
         material.extension.params.water_height = level;
@@ -688,21 +702,34 @@ fn sync_body_surfaces(
     }
 }
 
-fn sample_demo_water(
+#[derive(Resource, Default)]
+pub struct DemoWaterQuery {
+    query: WaterQuery,
+    fft_live: bool,
+}
+
+fn rebuild_demo_water_query(
     time: Res<Time>,
     sea: Res<SeaState>,
     field: Res<DemoField>,
     bake: Option<Res<FftBakeReceiver>>,
-    mut hulls: Query<(&Buoyant, &mut BuoyancyWaterSamples, &Transform)>,
     mut baked: Local<BakedSwell>,
+    mut shared: ResMut<DemoWaterQuery>,
 ) {
     baked.carry(&sea, bake.is_some());
-    let query = field.water_query(&sea, &baked, time.elapsed_secs());
+    shared.fft_live = baked.swell.is_some();
+    shared.query = field.water_query(&sea, &baked, time.elapsed_secs());
+}
+
+fn sample_demo_water(
+    shared: Res<DemoWaterQuery>,
+    mut hulls: Query<(&Buoyant, &mut BuoyancyWaterSamples, &Transform)>,
+) {
     for (buoyant, mut samples, transform) in &mut hulls {
         if !buoyant.enabled {
             continue;
         }
-        query.sample_probes(
+        shared.query.sample_probes(
             buoyant,
             transform.translation,
             transform.rotation,
@@ -762,21 +789,18 @@ fn drive_underwater_post(
     sea: Res<SeaState>,
     field: Res<DemoField>,
     bodies: Res<WaterBodies>,
-    bake: Option<Res<FftBakeReceiver>>,
+    shared: Res<DemoWaterQuery>,
     cameras: Query<&GlobalTransform, With<DemoCamera>>,
     mut post: Query<&mut UnderwaterPostProcess, With<DemoCamera>>,
-    mut baked: Local<BakedSwell>,
 ) {
     let (Some(camera), Some(mut settings)) = (cameras.iter().next(), post.iter_mut().next()) else {
         return;
     };
     let camera_at = camera.translation();
     let at = camera_at.xz();
-    baked.carry(&sea, bake.is_some());
-    let query = field.water_query(&sea, &baked, time.elapsed_secs());
     settings.time = time.elapsed_secs();
     settings.swells = sea.effective_swells();
-    let Some(sample) = query.sample(at) else {
+    let Some(sample) = shared.query.sample(at) else {
         settings.enabled = 0;
         return;
     };
@@ -797,7 +821,7 @@ fn drive_underwater_post(
         sample.body == WaterBodyId::OCEAN
             && sea.fft_enabled
             && sea.swells_enabled
-            && baked.swell.is_some(),
+            && shared.fft_live,
     ) as f32;
     settings.enabled = u32::from(camera_at.y < sample.surface);
 }
@@ -1339,7 +1363,11 @@ mod tests {
             .insert_resource(bodies)
             .insert_resource(field)
             .insert_resource(demo_sea())
-            .add_systems(Update, drive_underwater_post);
+            .insert_resource(DemoWaterQuery::default())
+            .add_systems(
+                Update,
+                (rebuild_demo_water_query, drive_underwater_post).chain(),
+            );
         let camera = app
             .world_mut()
             .spawn((
@@ -1427,9 +1455,21 @@ mod tests {
                 .heights
                 .iter()
                 .zip(field.spill.iter())
-                .all(|(height, spill)| (height - spill).abs() < 1.0e-6),
-            "the terrace drains straight into the sea it sits above"
+                .all(|(height, spill)| *spill >= *height - 1.0e-6),
+            "every cell spills at or above its own floor"
         );
+        for pit in &staircase.pits {
+            let center = (pit.min + pit.max) * 0.5;
+            let slot = field
+                .cell_of(center.x, center.y)
+                .expect("a pit centre is inside the field");
+            assert!(
+                field.spill[slot] > field.heights[slot],
+                "the pit at {center} is dug below its rim: floor {}, rim {}",
+                field.heights[slot],
+                field.spill[slot],
+            );
+        }
         assert_eq!(staircase.texel() * field.resolution.as_vec2(), field.size);
     }
 
