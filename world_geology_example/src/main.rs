@@ -29,7 +29,7 @@ fn main() {
         .add_plugins(MaterialPlugin::<SkyMaterial>::default())
         .insert_resource(GlobalAmbientLight {
             color: Color::srgb(0.6, 0.72, 0.85),
-            brightness: 260.0,
+            brightness: 1500.0,
             ..default()
         })
         .add_systems(Startup, spawn_scene)
@@ -59,12 +59,14 @@ fn spawn_scene(
             run_speed: 240.0,
             ..default()
         },
-        Transform::from_xyz(0.0, 420.0, 2600.0).looking_at(Vec3::new(0.0, 200.0, -600.0), Vec3::Y),
+        Transform::from_xyz(250.0, 320.0, -2350.0)
+            .looking_at(Vec3::new(-350.0, 260.0, -2450.0), Vec3::Y),
     ));
 
     commands.spawn((
         DirectionalLight {
             color: Color::srgb(0.98, 0.95, 0.82),
+            illuminance: 12000.0,
             shadow_maps_enabled: true,
             ..default()
         },

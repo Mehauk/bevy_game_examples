@@ -9,11 +9,11 @@ use bevy::prelude::*;
 use bevy::shader::Shader;
 use bevy_shader_kit::shader_override::install_shader_override;
 
+use crate::clipmap::CLIPMAP_RENDER_SHADER_PATH;
 use crate::marching_cubes::{
-    BUILD_DENSITIES_SHADER_PATH, CollisionProbeQueue, CollisionReply, CollisionRequest,
-    ForeignObject, ForeignObjectAo, MC_CELLS_SHADER_PATH, MC_INDICES_SHADER_PATH,
-    MC_PREP_INDIRECT_SHADER_PATH, MC_VERTICES_SHADER_PATH, VoxelShaders, collect_foreign_object_ao,
-    publish_foreign_object_probes,
+    BUILD_DENSITIES_SHADER_PATH, COLLISION_SHADER_PATH, CollisionProbeQueue, CollisionReply,
+    CollisionRequest, FOREIGN_AO_SHADER_PATH, ForeignObject, ForeignObjectAo, MC_CELLS_SHADER_PATH,
+    MC_INDICES_SHADER_PATH, MC_PREP_INDIRECT_SHADER_PATH, MC_VERTICES_SHADER_PATH, VoxelShaders,
 };
 use crate::streaming::GeologyViewer;
 use crate::streaming::RegenerateTerrain;
@@ -62,8 +62,18 @@ impl GroundProbe {
     }
 }
 
-const SHADER_SOURCE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/shaders/voxel");
+const SHADER_ASSET_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
+const EMBEDDED_PREFIX: &str = "embedded://world_geology/";
 const DENSITY_LIBRARY_SHADER: &str = "embedded://world_geology/shaders/voxel/density.wesl";
+const AO_LIBRARY_SHADER: &str = "embedded://world_geology/shaders/voxel/ao.wesl";
+const COLLISION_LIBRARY_SHADER: &str = "embedded://world_geology/shaders/voxel/collision.wesl";
+
+const HOT_LIBRARIES: [&str; 4] = [
+    DENSITY_LIBRARY_SHADER,
+    AO_LIBRARY_SHADER,
+    COLLISION_LIBRARY_SHADER,
+    CLIPMAP_RENDER_SHADER_PATH,
+];
 
 const MIN_SPEED: f32 = 5.0;
 const MAX_SPEED: f32 = 400.0;
@@ -91,22 +101,18 @@ impl Plugin for ViewerPlugin {
             .init_resource::<DensityHotReload>()
             .init_resource::<GroundProbe>()
             .add_systems(Startup, spawn_hud)
-            .add_systems(Update, (adjust_speed, teleport, arrow_key_look).chain())
+            .add_systems(
+                Update,
+                (adjust_speed, teleport, arrow_key_look, keep_camera_above_ground).chain(),
+            )
             .add_systems(Update, (toggle_debug_modes, reload_density_shaders, draw_block_bounds))
             .add_systems(
                 Update,
                 (collect_ground_probes, probe_ground_below_cameras).chain(),
             )
-            .add_systems(Update, keep_camera_above_ground)
             .add_systems(
                 Update,
-                (
-                    carry_ao_boulder,
-                    publish_foreign_object_probes,
-                    collect_foreign_object_ao,
-                    shade_boulder_with_ao,
-                )
-                    .chain(),
+                (carry_ao_boulder, shade_boulder_with_ao).chain(),
             )
             .add_systems(Update, update_hud);
     }
@@ -224,23 +230,48 @@ fn shader_file(embedded: &str) -> &str {
     embedded.rsplit('/').next().unwrap_or(embedded)
 }
 
-fn override_from_disk(
-    shaders: &mut Assets<Shader>,
-    embedded: &str,
-    missing: &mut Vec<String>,
-) -> Option<Handle<Shader>> {
-    let name = shader_file(embedded);
-    match std::fs::read_to_string(format!("{SHADER_SOURCE_DIR}/{name}")) {
-        Ok(source) => Some(install_shader_override(shaders, source, embedded.to_string())),
+fn shader_disk_path(embedded: &str) -> String {
+    match embedded.strip_prefix(EMBEDDED_PREFIX) {
+        Some(relative) => format!("{SHADER_ASSET_ROOT}/{relative}"),
+        None => embedded.to_string(),
+    }
+}
+
+fn read_disk_shader(embedded: &str, missing: &mut Vec<String>) -> Option<String> {
+    match std::fs::read_to_string(shader_disk_path(embedded)) {
+        Ok(source) => Some(source),
         Err(_) => {
-            missing.push(name.to_string());
+            missing.push(shader_file(embedded).to_string());
             None
         }
     }
 }
 
+fn override_from_disk(
+    shaders: &mut Assets<Shader>,
+    embedded: &str,
+    missing: &mut Vec<String>,
+) -> Option<Handle<Shader>> {
+    let source = read_disk_shader(embedded, missing)?;
+    Some(install_shader_override(shaders, source, embedded.to_string()))
+}
+
+fn reload_in_place(
+    assets: &AssetServer,
+    shaders: &mut Assets<Shader>,
+    embedded: &str,
+    missing: &mut Vec<String>,
+) {
+    let Some(source) = read_disk_shader(embedded, missing) else {
+        return;
+    };
+    let handle: Handle<Shader> = assets.load(embedded.to_string());
+    let _ = shaders.insert(handle.id(), Shader::from_wesl(source, embedded.to_string()));
+}
+
 fn reload_density_shaders(
     keys: Res<ButtonInput<KeyCode>>,
+    assets: Res<AssetServer>,
     mut shaders: ResMut<Assets<Shader>>,
     mut voxel: ResMut<VoxelShaders>,
     mut regen: ResMut<RegenerateTerrain>,
@@ -250,12 +281,16 @@ fn reload_density_shaders(
         return;
     }
     let mut missing: Vec<String> = Vec::new();
-    let _library = override_from_disk(&mut shaders, DENSITY_LIBRARY_SHADER, &mut missing);
+    for embedded in HOT_LIBRARIES {
+        reload_in_place(&assets, &mut shaders, embedded, &mut missing);
+    }
     let density = override_from_disk(&mut shaders, BUILD_DENSITIES_SHADER_PATH, &mut missing);
     let cells = override_from_disk(&mut shaders, MC_CELLS_SHADER_PATH, &mut missing);
     let prep = override_from_disk(&mut shaders, MC_PREP_INDIRECT_SHADER_PATH, &mut missing);
     let vertices = override_from_disk(&mut shaders, MC_VERTICES_SHADER_PATH, &mut missing);
     let indices = override_from_disk(&mut shaders, MC_INDICES_SHADER_PATH, &mut missing);
+    let collision = override_from_disk(&mut shaders, COLLISION_SHADER_PATH, &mut missing);
+    let foreign_ao = override_from_disk(&mut shaders, FOREIGN_AO_SHADER_PATH, &mut missing);
     if !missing.is_empty() {
         status.message = format!("F9 could not read {}", missing.join(", "));
         return;
@@ -265,11 +300,16 @@ fn reload_density_shaders(
     else {
         return;
     };
+    let (Some(collision), Some(foreign_ao)) = (collision, foreign_ao) else {
+        return;
+    };
     voxel.density = density;
     voxel.cells = cells;
     voxel.prep = prep;
     voxel.vertices = vertices;
     voxel.indices = indices;
+    voxel.collision = collision;
+    voxel.foreign_ao = foreign_ao;
     regen.0 = true;
     status.message = "density.wesl reloaded".to_string();
 }
@@ -348,11 +388,12 @@ fn keep_camera_above_ground(
     }
 }
 
-fn boulder_colour(light: f32) -> LinearRgba {
-    LinearRgba::rgb(
+fn boulder_colour(light: f32) -> Color {
+    Color::linear_rgba(
         BOULDER_TINT.0 * light,
         BOULDER_TINT.1 * light,
         BOULDER_TINT.2 * light,
+        1.0,
     )
 }
 
@@ -385,12 +426,12 @@ fn carry_ao_boulder(
         ForeignObjectAo::default(),
         Mesh3d(meshes.add(Sphere::new(BOULDER_RADIUS))),
         MeshMaterial3d(materials.add(StandardMaterial {
-            base_color: Color::srgb(BOULDER_TINT.0, BOULDER_TINT.1, BOULDER_TINT.2),
-            emissive: boulder_colour(1.0),
+            base_color: boulder_colour(1.0),
             perceptual_roughness: 0.9,
             ..default()
         })),
         Transform::from_translation(ahead),
+        GlobalTransform::from_translation(ahead),
     ));
 }
 
@@ -401,9 +442,9 @@ fn shade_boulder_with_ao(
     for (handle, ao) in &boulders {
         let shaded = boulder_colour(ao.ambient());
         if let Some(mut material) = materials.get_mut(handle)
-            && material.emissive != shaded
+            && material.base_color != shaded
         {
-            material.emissive = shaded;
+            material.base_color = shaded;
         }
     }
 }
@@ -542,13 +583,18 @@ fn boulder_line(modes: &DebugModes, boulder: Option<&ForeignObjectAo>) -> String
 mod tests {
     use super::*;
 
-    const HOT_RELOADED: [&str; 6] = [
+    const HOT_RELOADED: [&str; 11] = [
         DENSITY_LIBRARY_SHADER,
+        AO_LIBRARY_SHADER,
+        COLLISION_LIBRARY_SHADER,
+        CLIPMAP_RENDER_SHADER_PATH,
         BUILD_DENSITIES_SHADER_PATH,
         MC_CELLS_SHADER_PATH,
         MC_PREP_INDIRECT_SHADER_PATH,
         MC_VERTICES_SHADER_PATH,
         MC_INDICES_SHADER_PATH,
+        COLLISION_SHADER_PATH,
+        FOREIGN_AO_SHADER_PATH,
     ];
 
     #[test]
@@ -560,13 +606,14 @@ mod tests {
     #[test]
     fn every_hot_reloaded_shader_lies_beside_its_embedded_copy() {
         for embedded in HOT_RELOADED {
-            let path = format!("{SHADER_SOURCE_DIR}/{}", shader_file(embedded));
+            let path = shader_disk_path(embedded);
             assert!(std::path::Path::new(&path).is_file(), "{path} is missing");
         }
     }
 
     #[test]
     fn pressing_f9_installs_the_disk_shaders_and_regenerates() {
+        bevy::tasks::IoTaskPool::get_or_init(Default::default);
         let mut app = App::new();
         app.add_plugins(AssetPlugin::default())
             .init_asset::<Shader>()
@@ -861,7 +908,7 @@ mod tests {
                 .resource::<Assets<StandardMaterial>>()
                 .get(&material)
                 .unwrap()
-                .emissive,
+                .base_color,
             boulder_colour(1.0)
         );
         app.world_mut()
@@ -875,7 +922,7 @@ mod tests {
                 .resource::<Assets<StandardMaterial>>()
                 .get(&material)
                 .unwrap()
-                .emissive,
+                .base_color,
             boulder_colour(0.0)
         );
     }
