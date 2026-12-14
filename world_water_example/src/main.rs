@@ -68,7 +68,7 @@ const STILL_DYE: WaterDye = WaterDye {
 const CALM_INLAND_WAVES: WaveSpectrumWeights = WaveSpectrumWeights {
     gerstner: 0.0,
     fft: 0.0,
-    fbm_amplitude: 0.06,
+    fbm_amplitude: 0.2,
     fbm_frequency: 0.35,
     fbm_speed: 0.6,
     pad0: 0.0,
