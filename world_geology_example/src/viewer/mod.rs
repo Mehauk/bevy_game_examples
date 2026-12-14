@@ -103,13 +103,17 @@ impl Plugin for ViewerPlugin {
             .add_systems(Startup, spawn_hud)
             .add_systems(
                 Update,
-                (adjust_speed, teleport, arrow_key_look, keep_camera_above_ground).chain(),
+                (
+                    adjust_speed,
+                    teleport,
+                    arrow_key_look,
+                    collect_ground_probes,
+                    probe_ground_below_cameras,
+                    keep_camera_above_ground,
+                )
+                    .chain(),
             )
             .add_systems(Update, (toggle_debug_modes, reload_density_shaders, draw_block_bounds))
-            .add_systems(
-                Update,
-                (collect_ground_probes, probe_ground_below_cameras).chain(),
-            )
             .add_systems(
                 Update,
                 (carry_ao_boulder, shade_boulder_with_ao).chain(),

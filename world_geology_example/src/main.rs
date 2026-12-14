@@ -59,8 +59,8 @@ fn spawn_scene(
             run_speed: 240.0,
             ..default()
         },
-        Transform::from_xyz(250.0, 320.0, -2350.0)
-            .looking_at(Vec3::new(-350.0, 260.0, -2450.0), Vec3::Y),
+        Transform::from_xyz(250.0, 240.0, -2350.0)
+            .looking_at(Vec3::new(-350.0, 200.0, -2450.0), Vec3::Y),
     ));
 
     commands.spawn((
