@@ -963,6 +963,7 @@ fn drive_underwater_post(
     let tide = sea.sea_level - sea.base_level;
     let still = field.surface_at(at.x, at.y).unwrap_or(sea.sea_level) + tide;
     settings.water_height = still;
+    settings.eye_sub = sample.surface - camera_at.y;
     settings.optics = match bodies.get(sample.body) {
         Some(body) if body.kind != WaterBodyKind::Ocean => body.material.optics,
         _ => sea.optics,
