@@ -941,6 +941,7 @@ fn apply_body_material(material: &mut WaterMaterial, body: &WaterBodyMaterial, f
 }
 
 fn sync_body_surfaces(
+    time: Res<Time>,
     surface: Option<Res<WaterSurface>>,
     sea: Res<SeaState>,
     bodies: Res<WaterBodies>,
@@ -950,10 +951,11 @@ fn sync_body_surfaces(
     let Some(surface) = surface else {
         return;
     };
-    let Some(twin) = water.get(&surface.material).cloned() else {
+    let Some(sea_material) = water.get(&surface.material).cloned() else {
         return;
     };
     let tide = sea.sea_level - sea.base_level;
+    let elapsed = time.elapsed_secs();
     for (mut body, handle) in &mut hulls {
         let Some(data) = bodies.get(body.id) else {
             continue;
@@ -961,11 +963,13 @@ fn sync_body_surfaces(
         let Some(mut material) = water.get_mut(&handle.0) else {
             continue;
         };
-        *material = twin.clone();
+        material.base = sea_material.base.clone();
+        material.extension.share_sea_state_from(&sea_material.extension);
         material.extension.params.ocean_body = 0.0;
-        apply_body_material(&mut material, &data.material, body.flow);
+        material.extension.params.time = elapsed;
         let level = data.base_level + tide;
         material.extension.params.water_height = level;
+        apply_body_material(&mut material, &data.material, body.flow);
         body.level = level;
     }
 }
@@ -1789,6 +1793,10 @@ mod tests {
         assert_eq!(synced.extension.params.time, 0.0);
 
         app.world_mut()
+            .insert_resource(TimeUpdateStrategy::ManualDuration(
+                std::time::Duration::from_secs_f32(0.25),
+            ));
+        app.world_mut()
             .resource_mut::<Assets<WaterMaterial>>()
             .get_mut(&sea_material)
             .expect("the sea material")
@@ -1803,8 +1811,8 @@ mod tests {
             .get(&body_material)
             .expect("the body material");
         assert!(
-            (material.extension.params.time - 7.0).abs() < 1.0e-6,
-            "an inland surface keeps replaying the sea material, it does not freeze at frame one"
+            (material.extension.params.time - 0.25).abs() < 1.0e-6,
+            "an inland surface replays the clock, not whatever the sea material happened to hold"
         );
     }
 
@@ -1863,6 +1871,67 @@ mod tests {
         assert_eq!(
             material.extension.wakes.surge_count, 2,
             "a wake in a lake shows on that lake"
+        );
+    }
+
+    #[test]
+    fn an_inland_surface_borrows_the_sea_state_but_not_the_sea_itself() {
+        let bodies = demo_bodies();
+        let mut water = Assets::<WaterMaterial>::default();
+        let sea_material = water.add(WaterMaterial {
+            extension: WaterMaterialExt {
+                params: WaterParams {
+                    swell_edge_length: 64.0,
+                    ocean_body: 1.0,
+                    ..default()
+                },
+                body_sdf: Handle::from(bevy::asset::uuid::Uuid::from_u128(7)),
+                ..default()
+            },
+            ..default()
+        });
+        let body_material = water.add(WaterMaterial::default());
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(bodies)
+            .insert_resource(demo_sea())
+            .insert_resource(WaterSurface {
+                material: sea_material.clone(),
+                ring_materials: vec![],
+            })
+            .insert_resource(water)
+            .add_systems(Update, sync_body_surfaces);
+        app.world_mut().spawn((
+            BodySurface {
+                id: WaterBodyId(1),
+                level: 0.0,
+                flow: Vec2::ZERO,
+            },
+            MeshMaterial3d(body_material.clone()),
+        ));
+        app.update();
+
+        let material = app
+            .world()
+            .resource::<Assets<WaterMaterial>>()
+            .get(&body_material)
+            .expect("the body material");
+        assert_eq!(
+            material.extension.params.swell_edge_length, 0.0,
+            "an inland surface is not a clipmap ring and must not borrow the ring's swell step"
+        );
+        assert_eq!(
+            material.extension.params.ocean_body, 0.0,
+            "an inland surface is not the ocean"
+        );
+        assert_eq!(
+            material.extension.body_sdf,
+            Handle::default(),
+            "the ocean's hull foam field must not reach an inland lake"
+        );
+        assert!(
+            (material.extension.params.water_height - LAKE_CROWN_LEVEL).abs() < 1.0e-6,
+            "the lake rides its own crown level, not the sea level"
         );
     }
 
