@@ -28,11 +28,12 @@ use world_water::bodies::bake::{LakeBasinShape, RiverSpline, WaterBakeSpec, bake
 use world_water::buoyancy::{BuoyancySystems, BuoyancyWaterSamples, Buoyant};
 use world_water::ripples::{RippleField, RippleSystems};
 use world_water::{
-    FftBakeReceiver, FftSwellField, OceanExclusionZone, SeaBed, SeaState, SeaViewer,
-    UnderwaterPostProcess, WaterBodies, WaterBody, WaterBodyId, WaterBodyKind, WaterBodyMaterial,
-    WaterDye, WaterKitPlugin, WaterMaterial, WaterPlugin, WaterQualityConfig, WaterQuery,
-    WaterSample, WaterSurface, WaveSpectrumWeights, scalar_field_image,
-    shore_vert_damp, terrain_field_image,
+    FftBakeReceiver, FftSwellField, OceanExclusionZone, SeaBed, SeaState, SeaViewer, SweField,
+    SweFieldUniform, SweSprayView, SweSpring, UnderwaterPostProcess, WaterBodies, WaterBody,
+    WaterBodyId,
+    WaterBodyKind, WaterBodyMaterial, WaterDye, WaterKitPlugin, WaterMaterial, WaterPlugin,
+    WaterQualityConfig, WaterQuery, WaterSample, WaterSurface, WaveSpectrumWeights,
+    scalar_field_image, shore_vert_damp, terrain_field_image,
 };
 
 pub const WORLD_HALF: f32 = 300.0;
@@ -619,6 +620,12 @@ pub struct TerrainWetExt {
     pub flood_depth: Handle<Image>,
     #[uniform(121)]
     pub wet: TerrainWetParams,
+    #[texture(125, sample_type = "float", filterable = false)]
+    pub swe_depth: Handle<Image>,
+    #[texture(126, sample_type = "float", filterable = false)]
+    pub swe_foam: Handle<Image>,
+    #[uniform(127)]
+    pub swe_field: SweFieldUniform,
 }
 
 impl Default for TerrainWetExt {
@@ -632,6 +639,9 @@ impl Default for TerrainWetExt {
                 water_height: f32::MIN,
                 wetness_height: f32::MIN,
             },
+            swe_depth: default(),
+            swe_foam: default(),
+            swe_field: default(),
         }
     }
 }
@@ -650,7 +660,10 @@ fn spawn_terrain(
     mut materials: ResMut<Assets<TerrainWetMaterial>>,
     staircase: Res<Staircase>,
     field: Res<DemoField>,
+    mut swe: ResMut<SweField>,
+    mut images: ResMut<Assets<Image>>,
 ) {
+    swe.ensure_textures(&mut images);
     let world = field.world_field();
     commands.spawn((
         Name::new("Staircase"),
@@ -670,14 +683,27 @@ fn spawn_terrain(
             extension: TerrainWetExt {
                 terrain_field: world,
                 flood_field: world,
+                swe_depth: swe.published_depth.clone(),
+                swe_foam: swe.published_foam.clone(),
+                swe_field: swe.field_uniform(),
                 ..default()
             },
         })),
+    ));
+
+    commands.spawn((
+        Name::new("Crown Fall"),
+        SweSpring {
+            at: vec2(cells(-26), cells(18)),
+            radius: 3.0,
+            depth_per_second: 0.3,
+        },
     ));
 }
 
 fn sync_terrain_wetness(
     sea: Res<SeaState>,
+    swe: Res<SweField>,
     handles: Query<&MeshMaterial3d<TerrainWetMaterial>>,
     mut materials: ResMut<Assets<TerrainWetMaterial>>,
 ) {
@@ -685,12 +711,22 @@ fn sync_terrain_wetness(
         water_height: sea.sea_level,
         wetness_height: sea.wetness_height,
     };
+    let field = swe.field_uniform();
     for handle in &handles {
         let Some(mut material) = materials.get_mut(&handle.0) else {
             continue;
         };
         if material.extension.wet != wet {
             material.extension.wet = wet;
+        }
+        if material.extension.swe_field != field {
+            material.extension.swe_field = field;
+        }
+        if material.extension.swe_depth != swe.published_depth {
+            material.extension.swe_depth = swe.published_depth.clone();
+        }
+        if material.extension.swe_foam != swe.published_foam {
+            material.extension.swe_foam = swe.published_foam.clone();
         }
     }
 }
@@ -1218,6 +1254,7 @@ fn spawn_view(
         }),
         DepthPrepass,
         ScreenSpaceTransmission::default(),
+        SweSprayView,
         DemoCamera,
         UnderwaterPostProcess::default(),
         FreeCamera {
