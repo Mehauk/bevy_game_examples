@@ -13,8 +13,10 @@ use bevy::{
     },
     light::{GlobalAmbientLight, NotShadowCaster},
     mesh::{Indices, PrimitiveTopology},
-    pbr::MaterialPlugin,
+    pbr::{ExtendedMaterial, MaterialExtension, MaterialPlugin},
     prelude::*,
+    render::render_resource::{AsBindGroup, ShaderType},
+    shader::ShaderRef,
 };
 use bevy_shader_kit::{ShaderKitPlugin, SkyAtmosphere, SkyExt, SkyMaterial, WorldField};
 use bevy_splines::{
@@ -147,44 +149,26 @@ impl Staircase {
     }
 }
 
-const BEACH_BAY_MODULATION: f32 = 6.0;
-const BEACH_BAY_FREQUENCY: f32 = 0.025;
-const BEACH_START: f32 = -144.0;
-const BEACH_BERM_END: f32 = -158.0;
-const BEACH_SWASH_END: f32 = -195.0;
-const BEACH_SHELF_END: f32 = -280.0;
-const BEACH_BERM_TOP: f32 = 2.0;
-const BEACH_BERM_FOOT: f32 = 0.8;
-const BEACH_SWASH_SLOPE: f32 = 0.8 / 18.0;
-const BEACH_SHELF_FLOOR: f32 = -9.0;
-const BEACH_SANDBAR_HEIGHT: f32 = 0.55;
-const BEACH_SANDBAR_CENTRE: f32 = -215.0;
-const BEACH_SANDBAR_WIDTH: f32 = 10.0;
+const COAST_EDGE: f32 = cells(64);
+const COAST_TOP: f32 = 7.0;
+const COAST_FLOOR: f32 = -9.0;
+const COAST_TAPER: f32 = 0.45;
 
 fn smooth_unit(t: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-fn beach_height(x: f32, z: f32) -> Option<f32> {
-    let bx = x + BEACH_BAY_MODULATION * (z * BEACH_BAY_FREQUENCY).sin();
-    if bx > BEACH_START {
-        return None;
+fn coast_ramp(x: f32) -> f32 {
+    let t = (-x - COAST_EDGE) / (WORLD_HALF - COAST_EDGE);
+    COAST_TOP - (COAST_TOP - COAST_FLOOR) * smooth_unit(t.clamp(0.0, 1.0))
+}
+
+fn coast_blend(x: f32, z: f32) -> f32 {
+    if x >= -COAST_EDGE {
+        return 0.0;
     }
-    if bx >= BEACH_BERM_END {
-        let t = (BEACH_START - bx) / (BEACH_START - BEACH_BERM_END);
-        return Some(BEACH_BERM_TOP - (BEACH_BERM_TOP - BEACH_BERM_FOOT) * smooth_unit(t));
-    }
-    if bx >= BEACH_SWASH_END {
-        return Some(BEACH_BERM_FOOT + BEACH_SWASH_SLOPE * (bx - BEACH_BERM_END));
-    }
-    if bx >= BEACH_SHELF_END {
-        let swash_foot = BEACH_BERM_FOOT + BEACH_SWASH_SLOPE * (BEACH_SWASH_END - BEACH_BERM_END);
-        let t = (BEACH_SWASH_END - bx) / (BEACH_SWASH_END - BEACH_SHELF_END);
-        let base = swash_foot + (BEACH_SHELF_FLOOR - swash_foot) * smooth_unit(t);
-        let offset = (bx - BEACH_SANDBAR_CENTRE) / BEACH_SANDBAR_WIDTH;
-        return Some(base + BEACH_SANDBAR_HEIGHT * (-(offset * offset)).exp());
-    }
-    Some(BEACH_SHELF_FLOOR)
+    let ratio = z.abs() / x.abs();
+    smooth_unit(((1.0 - ratio) / COAST_TAPER).clamp(0.0, 1.0))
 }
 
 impl Staircase {
@@ -195,7 +179,11 @@ impl Staircase {
                 height = step.height;
             }
         }
-        beach_height(x, z).unwrap_or(height)
+        let blend = coast_blend(x, z);
+        if blend <= 0.0 {
+            return height;
+        }
+        height + (coast_ramp(x) - height) * blend
     }
 }
 
@@ -566,6 +554,7 @@ impl Plugin for DemoPlugin {
                 (
                     rebuild_demo_water_query,
                     upload_fields,
+                    sync_terrain_wetness,
                     sync_body_surfaces,
                     sync_sky_sun,
                     drive_viewer,
@@ -610,13 +599,58 @@ fn sync_sky_sun(
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Reflect, ShaderType)]
+pub struct TerrainWetParams {
+    pub water_height: f32,
+    pub wetness_height: f32,
+}
+
+#[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
+pub struct TerrainWetExt {
+    #[uniform(114)]
+    pub terrain_field: WorldField,
+    #[texture(115, sample_type = "float", filterable = false)]
+    pub terrain_height: Handle<Image>,
+    #[uniform(117)]
+    pub flood_field: WorldField,
+    #[texture(116, sample_type = "float", filterable = false)]
+    pub flood_depth: Handle<Image>,
+    #[uniform(121)]
+    pub wet: TerrainWetParams,
+}
+
+impl Default for TerrainWetExt {
+    fn default() -> Self {
+        Self {
+            terrain_field: default(),
+            terrain_height: default(),
+            flood_field: default(),
+            flood_depth: default(),
+            wet: TerrainWetParams {
+                water_height: f32::MIN,
+                wetness_height: f32::MIN,
+            },
+        }
+    }
+}
+
+impl MaterialExtension for TerrainWetExt {
+    fn fragment_shader() -> ShaderRef {
+        "embedded://world_water/shaders/terrain/wet_sand.wesl".into()
+    }
+}
+
+pub type TerrainWetMaterial = ExtendedMaterial<StandardMaterial, TerrainWetExt>;
+
 fn spawn_terrain(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut materials: ResMut<Assets<TerrainWetMaterial>>,
     staircase: Res<Staircase>,
     field: Res<DemoField>,
 ) {
+    let world = field.world_field();
     commands.spawn((
         Name::new("Staircase"),
         Mesh3d(meshes.add(heightfield_mesh(
@@ -625,12 +659,39 @@ fn spawn_terrain(
             field.bounds_min,
             field.size,
         ))),
-        MeshMaterial3d(materials.add(StandardMaterial {
-            base_color: Color::srgb(0.44, 0.46, 0.38),
-            perceptual_roughness: 0.92,
-            ..default()
+        MeshMaterial3d(materials.add(TerrainWetMaterial {
+            base: StandardMaterial {
+                base_color: Color::srgb(0.44, 0.46, 0.38),
+                perceptual_roughness: 0.92,
+                reflectance: 0.35,
+                ..default()
+            },
+            extension: TerrainWetExt {
+                terrain_field: world,
+                flood_field: world,
+                ..default()
+            },
         })),
     ));
+}
+
+fn sync_terrain_wetness(
+    sea: Res<SeaState>,
+    handles: Query<&MeshMaterial3d<TerrainWetMaterial>>,
+    mut materials: ResMut<Assets<TerrainWetMaterial>>,
+) {
+    let wet = TerrainWetParams {
+        water_height: sea.sea_level,
+        wetness_height: sea.wetness_height,
+    };
+    for handle in &handles {
+        let Some(mut material) = materials.get_mut(&handle.0) else {
+            continue;
+        };
+        if material.extension.wet != wet {
+            material.extension.wet = wet;
+        }
+    }
 }
 
 fn spawn_body_surfaces(
@@ -683,6 +744,8 @@ fn upload_fields(
     field: Res<DemoField>,
     surface: Option<Res<WaterSurface>>,
     mut water: ResMut<Assets<WaterMaterial>>,
+    shore: Query<&MeshMaterial3d<TerrainWetMaterial>>,
+    mut terrain_materials: ResMut<Assets<TerrainWetMaterial>>,
     mut images: ResMut<Assets<Image>>,
     mut uploaded: Local<bool>,
 ) {
@@ -701,6 +764,15 @@ fn upload_fields(
     let flood = images.add(scalar_field_image(field.resolution, &field.depths));
     for handle in surface.all() {
         let Some(mut material) = water.get_mut(handle) else {
+            continue;
+        };
+        material.extension.terrain_field = world;
+        material.extension.terrain_height = terrain.clone();
+        material.extension.flood_field = world;
+        material.extension.flood_depth = flood.clone();
+    }
+    for handle in &shore {
+        let Some(mut material) = terrain_materials.get_mut(&handle.0) else {
             continue;
         };
         material.extension.terrain_field = world;
@@ -1061,6 +1133,7 @@ fn main() {
         .add_plugins(DemoPlugin)
         .add_plugins(FreeCameraPlugin)
         .add_plugins(MaterialPlugin::<SkyMaterial>::default())
+        .add_plugins(MaterialPlugin::<TerrainWetMaterial>::default())
         .insert_resource(GlobalAmbientLight {
             color: Color::srgb(0.6, 0.72, 0.85),
             brightness: 260.0,
@@ -1085,6 +1158,7 @@ fn register_scene_types(app: &mut App) {
         .register_type::<Aabb>()
         .register_type::<Mesh3d>()
         .register_type::<MeshMaterial3d<StandardMaterial>>()
+        .register_type::<MeshMaterial3d<TerrainWetMaterial>>()
         .register_type::<GltfExtras>()
         .register_type::<GltfSceneExtras>()
         .register_type::<GltfSceneName>()
@@ -1189,55 +1263,61 @@ mod tests {
     }
 
     #[test]
-    fn the_west_beach_meets_the_terrace_and_crosses_the_sea_level() {
+    fn the_west_side_ramps_gently_to_the_sea() {
         let staircase = Staircase::terrace();
         assert!(
-            (staircase.ground_height(-144.0, 0.0) - BEACH_BERM_TOP).abs() < 1.0e-4,
-            "the berm starts level with the +2 terrace"
+            (staircase.ground_height(-100.0, 0.0) - COAST_TOP).abs() < 1.0e-4,
+            "the coast starts level with the +7 step"
         );
         assert!(
-            (staircase.ground_height(-158.0, 0.0) - BEACH_BERM_FOOT).abs() < 1.0e-4,
-            "the berm foot meets the swash ramp"
+            (staircase.ground_height(-300.0, 0.0) - COAST_FLOOR).abs() < 1.0e-4,
+            "the coast settles onto the outer sea floor at the world edge"
+        );
+        assert!(staircase.ground_height(-190.0, 0.0) > 0.0);
+        assert!(staircase.ground_height(-200.0, 0.0) < 0.0);
+        let mut previous = staircase.ground_height(-100.0, 60.0);
+        let mut x = -105.0;
+        while x > -300.0 {
+            let next = staircase.ground_height(x, 60.0);
+            assert!(next < previous, "the coast only falls as it runs seaward");
+            assert!(
+                previous - next < 1.5,
+                "the coast is a ramp, not a cliff: {previous} -> {next}"
+            );
+            previous = next;
+            x -= 5.0;
+        }
+    }
+
+    #[test]
+    fn the_coast_fades_into_the_stepped_sides() {
+        let staircase = Staircase::terrace();
+        assert!(
+            (staircase.ground_height(-200.0, 240.0) + 3.0).abs() < 1.0e-4,
+            "the diagonal corner keeps the stepped -3 shelf"
         );
         assert!(
-            staircase.ground_height(-176.0, 0.0).abs() < 1.0e-4,
-            "the swash ramp crosses SEA_LEVEL near x = -176"
-        );
-        assert!(staircase.ground_height(-170.0, 0.0) > 0.0);
-        assert!(staircase.ground_height(-185.0, 0.0) < 0.0);
-        assert!(
-            (staircase.ground_height(-290.0, 0.0) - BEACH_SHELF_FLOOR).abs() < 1.0e-4,
-            "the shelf settles onto the outer step"
+            staircase.ground_height(-200.0, 0.0) > -2.0,
+            "while the open -X face rides the ramp"
         );
     }
 
     #[test]
-    fn the_submerged_sandbar_shoals_the_shelf() {
-        let staircase = Staircase::terrace();
-        let crest = staircase.ground_height(-215.0, 0.0);
-        assert!(crest < 0.0, "the bar stays submerged: {crest}");
+    fn the_wet_sand_shader_binds_the_wetness_fields() {
+        let shader = include_str!("shaders/terrain/wet_sand.wesl");
         assert!(
-            crest > -1.6,
-            "the bar shoals the shelf to about a metre: {crest}"
+            shader.contains("@binding(121)"),
+            "the wet levels ride in the material bind group"
         );
+        assert!(shader.contains("terrain_height_at(pbr_input.world_position.xz)"));
+        assert!(shader.contains("flood_depth_at(pbr_input.world_position.xz)"));
         assert!(
-            crest > staircase.ground_height(-240.0, 0.0),
-            "the bar stands proud of the shelf beyond it"
+            shader.contains("max(water_height, wetness_height)"),
+            "the wet band rides the higher of the sea level and the soaked line"
         );
-    }
-
-    #[test]
-    fn the_beach_bay_curves_the_shoreline_with_z() {
-        let staircase = Staircase::terrace();
-        let bay = std::f32::consts::FRAC_PI_2 / BEACH_BAY_FREQUENCY;
-        assert!(
-            staircase.ground_height(-176.0, bay) > 0.0,
-            "the modulation runs the beach seaward where it peaks"
-        );
-        assert!(
-            staircase.ground_height(-176.0, -bay) < 0.0,
-            "and floods the same x where it dips, curving the shoreline"
-        );
+        assert!(shader.contains("const WET_DARKEN: f32 = 0.44;"));
+        assert!(shader.contains("const WET_ROUGHNESS: f32 = 0.06;"));
+        assert!(shader.contains("const WET_REFLECTANCE: f32 = 0.65;"));
     }
 
     #[test]
