@@ -25,7 +25,8 @@ use bevy_splines::{
 };
 use world_water::boat::{Boat, BoatPlugin, HULL_LENGTH};
 use world_water::bodies::bake::{
-    ChannelObstacle, LakeBasinShape, RiverFlowBake, RiverSpline, WaterBakeSpec, bake_water_field,
+    BakedWaterField, ChannelObstacle, LakeBasinShape, RiverFlowBake, RiverSpline, WaterBakeSpec,
+    bake_water_field,
 };
 use world_water::buoyancy::{BuoyancySystems, BuoyancyWaterSamples, Buoyant};
 use world_water::ripples::{RippleField, RippleSystems};
@@ -34,8 +35,8 @@ use world_water::{
     SweFieldUniform, SweSprayView, SweSpring, UnderwaterPostProcess, WaterBodies, WaterBody,
     WaterBodyId,
     WaterBodyKind, WaterBodyMaterial, WaterDye, WaterKitPlugin, WaterMaterial, WaterPlugin,
-    WaterQualityConfig, WaterQuery, WaterSample, WaterSurface, WaveSpectrumWeights,
-    scalar_field_image, shore_vert_damp, terrain_field_image,
+    WaterQualityConfig, WaterQuery, WaterSample, WaterSurface, WaterVtAtlas, WaveSpectrumWeights,
+    VtAtlasConfig, scalar_field_image, shore_vert_damp, terrain_field_image,
 };
 
 pub const WORLD_HALF: f32 = 300.0;
@@ -400,6 +401,7 @@ pub struct DemoField {
     pub flow: Arc<Vec<Vec2>>,
     pub water_depths: Arc<Vec<f32>>,
     pub body_ids: Arc<Vec<WaterBodyId>>,
+    pub baked: BakedWaterField,
 }
 
 impl DemoField {
@@ -474,6 +476,7 @@ impl DemoField {
             flow: Arc::new(flow),
             water_depths: Arc::new(water_depths),
             body_ids: Arc::new(body_ids),
+            baked,
         }
     }
 
@@ -636,6 +639,7 @@ impl Plugin for DemoPlugin {
                     rebuild_demo_water_query,
                     upload_fields,
                     sync_terrain_wetness,
+                    attach_body_vt,
                     sync_body_surfaces,
                     sync_sky_sun,
                     drive_viewer,
@@ -910,9 +914,6 @@ fn apply_body_material(material: &mut WaterMaterial, body: &WaterBodyMaterial, f
     } else {
         0.0
     };
-    extension.params.wave_energy *= body.waves.fft;
-    extension.fft_params.swell_strength *= body.waves.fft;
-    extension.fft_params.chop_strength *= body.waves.fft;
     for wave in extension
         .swells
         .waves
@@ -937,6 +938,33 @@ fn apply_body_material(material: &mut WaterMaterial, body: &WaterBodyMaterial, f
         (base.perceptual_roughness * overrides.roughness_scale).clamp(0.0, 1.0);
     if flow.length_squared() > 0.0 {
         extension.detail_settings.drift = flow;
+    }
+}
+
+fn attach_body_vt(
+    field: Res<DemoField>,
+    mut images: ResMut<Assets<Image>>,
+    mut water: ResMut<Assets<WaterMaterial>>,
+    mut atlas: Local<Option<WaterVtAtlas>>,
+) {
+    let atlas = atlas.get_or_insert_with(|| {
+        WaterVtAtlas::build(
+            &field.baked,
+            &mut images,
+            VtAtlasConfig::covering(Vec2::splat(-WORLD_HALF), Vec2::splat(WORLD_HALF)),
+        )
+    });
+    for (_, material) in water.iter_mut() {
+        let extension = &mut material.extension;
+        if extension.vt_table == atlas.vat {
+            continue;
+        }
+        extension.vt_frame = atlas.frame;
+        extension.vt_table = atlas.vat.clone();
+        extension.vt_height_pool = atlas.height_pool.clone();
+        extension.vt_flow_pool = atlas.flow_pool.clone();
+        extension.vt_distance_pool = atlas.distance_pool.clone();
+        extension.vt_material_pool = atlas.material_pool.clone();
     }
 }
 
@@ -966,6 +994,8 @@ fn sync_body_surfaces(
         material.base = sea_material.base.clone();
         material.extension.share_sea_state_from(&sea_material.extension);
         material.extension.params.ocean_body = 0.0;
+        material.extension.params.body_id = data.id.shader_id() as f32;
+        material.extension.params.body_level = data.base_level;
         material.extension.params.time = elapsed;
         let level = data.base_level + tide;
         material.extension.params.water_height = level;
@@ -1769,12 +1799,9 @@ mod tests {
                 "and its steepness with it"
             );
             assert!(
-                (material.extension.params.wave_energy - 1.0).abs() < 1.0e-6,
-                "the fft weight scales the sea's own energy, not replaces it"
-            );
-            assert!(
-                (material.extension.fft_params.swell_strength - 0.4).abs() < 1.0e-6,
-                "and the baked fft strengths"
+                (material.extension.params.wave_energy - 2.0).abs() < 1.0e-6
+                    && (material.extension.fft_params.swell_strength - 0.8).abs() < 1.0e-6,
+                "the fft weight rides the body material table, never the material itself"
             );
             assert!(
                 (material.extension.detail_settings.normal_gain - 0.1).abs() < 1.0e-6
