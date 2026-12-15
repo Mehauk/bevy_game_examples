@@ -13,7 +13,7 @@ use bevy::{
     },
     light::{GlobalAmbientLight, NotShadowCaster},
     mesh::{Indices, PrimitiveTopology},
-    pbr::{ExtendedMaterial, MaterialExtension, MaterialPlugin},
+    pbr::{ExtendedMaterial, MaterialExtension, MaterialPlugin, ScreenSpaceTransmission},
     prelude::*,
     render::render_resource::{AsBindGroup, ShaderType},
     shader::ShaderRef,
@@ -1189,6 +1189,7 @@ fn spawn_view(
             ..default()
         }),
         DepthPrepass,
+        ScreenSpaceTransmission::default(),
         DemoCamera,
         UnderwaterPostProcess::default(),
         FreeCamera {
