@@ -24,7 +24,9 @@ use bevy_splines::{
     extrude_corridor,
 };
 use world_water::boat::{Boat, BoatPlugin, HULL_LENGTH};
-use world_water::bodies::bake::{LakeBasinShape, RiverSpline, WaterBakeSpec, bake_water_field};
+use world_water::bodies::bake::{
+    ChannelObstacle, LakeBasinShape, RiverFlowBake, RiverSpline, WaterBakeSpec, bake_water_field,
+};
 use world_water::buoyancy::{BuoyancySystems, BuoyancyWaterSamples, Buoyant};
 use world_water::ripples::{RippleField, RippleSystems};
 use world_water::{
@@ -40,9 +42,12 @@ pub const WORLD_HALF: f32 = 300.0;
 pub const FIELD_CELLS: u32 = 512;
 pub const TERRAIN_CELLS: u32 = 385;
 pub const SEA_LEVEL: f32 = 0.0;
-pub const RIVER_LEVEL: f32 = 3.0;
-pub const RIVER_WIDTH: f32 = 9.0;
+pub const RIVER_HEAD: f32 = 4.5;
+pub const RIVER_MOUTH: f32 = 2.0;
+pub const RIVER_DEPTH: f32 = 2.0;
 pub const RIVER_SPEED: f32 = 1.0;
+pub const RIVER_TEXEL: f32 = 1.0;
+pub const RIVER_BAKE_STEPS: usize = 900;
 
 const TERRAIN_STEP: f32 = 2.0 * WORLD_HALF / (TERRAIN_CELLS - 1) as f32;
 
@@ -53,7 +58,7 @@ const fn cells(count: i32) -> f32 {
 pub const LAKE_CROWN: (Vec2, Vec2) = (Vec2::splat(cells(-18)), Vec2::splat(cells(18)));
 pub const LAKE_TERRACE: (Vec2, Vec2) = (vec2(cells(40), cells(-10)), vec2(cells(62), cells(10)));
 pub const LAKE_SHORE: (Vec2, Vec2) = (vec2(cells(-90), cells(-12)), vec2(cells(-70), cells(12)));
-pub const RIVER_BOUNDS: (Vec2, Vec2) = (vec2(cells(68), cells(-92)), vec2(cells(90), cells(92)));
+pub const RIVER_BOUNDS: (Vec2, Vec2) = (vec2(106.0, cells(-96)), vec2(140.0, cells(96)));
 
 const LAKE_CROWN_LEVEL: f32 = 10.5;
 const LAKE_TERRACE_LEVEL: f32 = 5.5;
@@ -212,16 +217,93 @@ impl SeaBed for Staircase {
 pub struct RiverRoute(pub SampledSpline);
 
 pub fn river_knots() -> Vec<Vec3> {
-    [
+    const COURSE: [(f32, f32); 8] = [
         (122.0, -cells(92)),
-        (130.0, -70.0),
-        (116.0, 0.0),
-        (130.0, 70.0),
-        (122.0, cells(92)),
+        (131.0, -84.0),
+        (118.0, -52.0),
+        (128.0, -24.0),
+        (114.0, 4.0),
+        (126.0, 36.0),
+        (133.0, 66.0),
+        (121.0, cells(92)),
+    ];
+    let last = (COURSE.len() - 1) as f32;
+    COURSE
+        .iter()
+        .enumerate()
+        .map(|(i, (x, z))| {
+            let t = i as f32 / last;
+            Vec3::new(*x, RIVER_HEAD + (RIVER_MOUTH - RIVER_HEAD) * t, *z)
+        })
+        .collect()
+}
+
+pub fn river_spec() -> SplineSpec {
+    let bed: Vec<Vec3> = river_knots()
+        .into_iter()
+        .map(|knot| vec3(knot.x, 0.0, knot.z))
+        .collect();
+    SplineSpec::new(bed)
+}
+
+pub fn river_route() -> SampledSpline {
+    SampledSpline::from_spec(&river_spec()).expect("the river spline has enough knots to compile")
+}
+
+pub fn river_width() -> SplineChannel<f32> {
+    SplineChannel::new([
+        (0.0, 11.0),
+        (0.22, 6.0),
+        (0.42, 12.0),
+        (0.63, 5.5),
+        (1.0, 10.0),
+    ])
+}
+
+fn river_profile() -> CorridorProfile {
+    CorridorProfile {
+        half_width: river_width(),
+        ..CorridorProfile::uniform(0.0, 0.0, 1.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RiverBar {
+    pub u: f32,
+    pub lateral: f32,
+    pub radius: f32,
+    pub crest: f32,
+}
+
+impl RiverBar {
+    pub fn center(&self, route: &SampledSpline) -> Vec2 {
+        let along = route.total_length() * self.u;
+        let tangent = route.tangent_at_distance(along).xz();
+        route.position_at_distance(along).xz() + tangent.perp() * self.lateral
+    }
+}
+
+pub fn river_bars() -> Vec<RiverBar> {
+    [
+        RiverBar { u: 0.14, lateral: 1.6, radius: 2.2, crest: 1.1 },
+        RiverBar { u: 0.30, lateral: -1.4, radius: 2.4, crest: 0.8 },
+        RiverBar { u: 0.47, lateral: 2.2, radius: 2.0, crest: 1.3 },
+        RiverBar { u: 0.60, lateral: 0.0, radius: 2.6, crest: 1.5 },
+        RiverBar { u: 0.78, lateral: -1.5, radius: 2.0, crest: 1.0 },
+        RiverBar { u: 0.90, lateral: 1.8, radius: 2.2, crest: 1.2 },
     ]
-    .into_iter()
-    .map(|(x, z)| Vec3::new(x, RIVER_LEVEL, z))
-    .collect()
+    .to_vec()
+}
+
+fn river_obstacles(route: &SampledSpline) -> Vec<ChannelObstacle> {
+    river_bars()
+        .into_iter()
+        .map(|bar| ChannelObstacle::Sandbar {
+            center: bar.center(route),
+            radius: bar.radius,
+            crest: bar.crest,
+        })
+        .collect()
 }
 
 pub fn demo_bodies() -> WaterBodies {
@@ -257,7 +339,7 @@ pub fn demo_bodies() -> WaterBodies {
     }
 
     let mut river = WaterBody::new(WaterBodyId(4), WaterBodyKind::RiverSpline, "Terrace River");
-    river.base_level = RIVER_LEVEL;
+    river.base_level = (RIVER_HEAD + RIVER_MOUTH) * 0.5;
     river.bounds = RIVER_BOUNDS;
     river.material.waves = CALM_INLAND_WAVES;
     river.material.dye = WaterDye {
@@ -281,19 +363,16 @@ fn lake_polygon(bounds: (Vec2, Vec2)) -> Vec<Vec2> {
 }
 
 fn bake_shapes() -> (Vec<RiverSpline>, Vec<LakeBasinShape>) {
-    let bed_knots: Vec<Vec3> = river_knots()
-        .into_iter()
-        .map(|knot| vec3(knot.x, 0.0, knot.z))
-        .collect();
-    let spec = SplineSpec::new(bed_knots);
+    let route = river_route();
     let river = RiverSpline::new(
         WaterBodyId(4),
-        spec,
-        SplineChannel::constant(RIVER_WIDTH),
+        river_spec(),
+        river_width(),
         SplineChannel::constant(RIVER_SPEED),
-        RIVER_LEVEL,
-        RIVER_LEVEL,
-    );
+        RIVER_HEAD,
+        RIVER_MOUTH,
+    )
+    .with_obstacles(river_obstacles(&route));
     let lakes: Vec<LakeBasinShape> = [
         (WaterBodyId(1), LAKE_CROWN, LAKE_CROWN_LEVEL),
         (WaterBodyId(2), LAKE_TERRACE, LAKE_TERRACE_LEVEL),
@@ -335,6 +414,7 @@ impl DemoField {
             WaterBakeSpec::new(bounds_min, bounds_min + size, FIELD_CELLS),
             &rivers,
             &lakes,
+            &RiverFlowBake::solved(RIVER_TEXEL, RIVER_BAKE_STEPS, RIVER_DEPTH),
         );
         let ocean = bodies
             .iter()
@@ -542,8 +622,7 @@ impl Plugin for DemoPlugin {
         let staircase = Staircase::terrace();
         let bodies = demo_bodies();
         let field = DemoField::bake(&staircase, &bodies);
-        let route = SampledSpline::from_spec(&SplineSpec::new(river_knots()))
-            .expect("the river spline has enough knots to compile");
+        let route = river_route();
         app.insert_resource(demo_sea())
             .insert_resource(staircase)
             .insert_resource(bodies)
@@ -744,7 +823,7 @@ fn spawn_body_surfaces(
             WaterBodyKind::Ocean => continue,
             WaterBodyKind::RiverSpline => extrude_corridor(
                 &route.0,
-                &CorridorProfile::uniform(RIVER_WIDTH * 0.5, 0.0, 1.0),
+                &river_profile(),
                 &CrossSection::ribbon(LAKE_CELLS),
                 &ExtrudeConfig::default(),
                 None,
@@ -1435,7 +1514,10 @@ mod tests {
         let surface = field
             .surface_at(on_course.x, on_course.y)
             .expect("the river floats");
-        assert!((surface - RIVER_LEVEL).abs() < 1.0e-4);
+        assert!(
+            (surface - (RIVER_HEAD + RIVER_MOUTH) * 0.5).abs() < 0.6,
+            "the mid-river surface rides the middle of the slope: {surface}"
+        );
         let query = field.water_query(&demo_sea(), &BakedSwell::default(), 0.0);
         let sample = query.sample(on_course).expect("the river is water");
         assert!(
@@ -1443,6 +1525,71 @@ mod tests {
             "the baked river carries its flow to the water query: {:?}",
             sample.velocity
         );
+    }
+
+    #[test]
+    fn the_river_runs_downhill_from_its_head_to_its_mouth() {
+        let (_, _, field) = world();
+        let route = river_route();
+        let total = route.total_length();
+        let levels: Vec<f32> = [0.04f32, 0.25, 0.5, 0.75, 0.96]
+            .into_iter()
+            .map(|u| {
+                let at = route.position_at_distance(total * u);
+                field
+                    .surface_at(at.x, at.z)
+                    .unwrap_or_else(|| panic!("the river is wet at u {u}"))
+            })
+            .collect();
+        for pair in levels.windows(2) {
+            assert!(
+                pair[0] > pair[1],
+                "the river must fall as it runs: {levels:?}"
+            );
+        }
+        assert!(
+            (levels.first().unwrap() - RIVER_HEAD).abs() < 0.6,
+            "the head sits at its design level: {levels:?}"
+        );
+        assert!(
+            (levels.last().unwrap() - RIVER_MOUTH).abs() < 0.6,
+            "the mouth sits at its design level: {levels:?}"
+        );
+    }
+
+    #[test]
+    fn the_river_current_follows_its_winding_channel() {
+        let (_, _, field) = world();
+        let route = river_route();
+        let total = route.total_length();
+        let readings: Vec<(f32, f32)> = (1..12)
+            .map(|i| {
+                let along = total * i as f32 / 12.0;
+                let at = route.position_at_distance(along);
+                let flow = field.flow_at(at.x, at.z);
+                let speed = flow.length();
+                let downstream =
+                    flow.dot(route.tangent_at_distance(along).xz()) / speed.max(1.0e-6);
+                (speed, downstream)
+            })
+            .collect();
+        let speeds: Vec<f32> = readings.iter().map(|reading| reading.0).collect();
+        let slowest = speeds.iter().copied().fold(f32::MAX, f32::min);
+        let fastest = speeds.iter().copied().fold(0.0f32, f32::max);
+        assert!(
+            slowest > 0.2,
+            "the centreline must stay inside the current everywhere: {speeds:?}"
+        );
+        assert!(
+            fastest > slowest * 1.3,
+            "narrows and sandbars must give the current a shape: {speeds:?}"
+        );
+        for reading in &readings {
+            assert!(
+                reading.1 > 0.7,
+                "the current must follow the bends, not cut across them: {readings:?}"
+            );
+        }
     }
 
     #[test]
