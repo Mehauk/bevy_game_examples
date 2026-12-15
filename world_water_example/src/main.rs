@@ -527,6 +527,7 @@ impl Plugin for DemoPlugin {
                     rebuild_demo_water_query,
                     upload_fields,
                     sync_body_surfaces,
+                    sync_sky_sun,
                     drive_viewer,
                     drive_underwater_post,
                     arrow_key_look,
@@ -539,6 +540,33 @@ impl Plugin for DemoPlugin {
                 FixedUpdate,
                 sample_demo_water.in_set(BuoyancySystems::Sample),
             );
+    }
+}
+
+const SKY_SUN_GLOW_PER_LUX: f32 = 1.0 / 10000.0;
+
+fn sync_sky_sun(
+    lights: Query<(&DirectionalLight, &Transform)>,
+    sky_handles: Query<&MeshMaterial3d<SkyMaterial>>,
+    mut sky_materials: ResMut<Assets<SkyMaterial>>,
+) {
+    let Some((light, transform)) = lights.iter().next() else {
+        return;
+    };
+    let Some(handle) = sky_handles.iter().next() else {
+        return;
+    };
+    let Some(mut material) = sky_materials.get_mut(handle.id()) else {
+        return;
+    };
+    let direction = -*transform.forward();
+    let glow = light.color.to_linear().to_vec3() * (light.illuminance * SKY_SUN_GLOW_PER_LUX);
+    let atmosphere = &mut material.extension.atmosphere;
+    if atmosphere.sun_direction != direction {
+        atmosphere.sun_direction = direction;
+    }
+    if atmosphere.sun_glow != glow {
+        atmosphere.sun_glow = glow;
     }
 }
 
