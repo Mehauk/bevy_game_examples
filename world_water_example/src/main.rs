@@ -1232,6 +1232,7 @@ fn spawn_view(
 mod tests {
     use super::*;
     use bevy::time::TimeUpdateStrategy;
+    use world_water::boat::patrol_circuit;
     use world_water::{
         BodyOverrideChannels, FftWaterParams, RippleSet, SwellSet, SwellWave, WakeSet,
         WaterMaterialExt, WaterParams, WaveSpectrumWeights,
@@ -1286,6 +1287,22 @@ mod tests {
             );
             previous = next;
             x -= 5.0;
+        }
+    }
+
+    #[test]
+    fn the_patrol_circuit_stays_afloat() {
+        let staircase = Staircase::terrace();
+        let route = patrol_circuit();
+        let lap = route.total_length();
+        for step in 0..240 {
+            let at = route.sample_at_distance(step as f32 * lap / 240.0).position;
+            assert!(
+                staircase.ground_height(at.x, at.z) < SEA_LEVEL - 0.5,
+                "the patrol circuit runs aground at ({}, {})",
+                at.x,
+                at.z
+            );
         }
     }
 
