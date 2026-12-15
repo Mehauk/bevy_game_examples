@@ -1,9 +1,10 @@
 use bevy::{
-    camera_controller::free_camera::FreeCamera, core_pipeline::tonemapping::Tonemapping,
-    light::GlobalAmbientLight, prelude::*,
+    camera_controller::free_camera::FreeCamera, core_pipeline::tonemapping::Tonemapping, prelude::*,
 };
 use bevy_shader_kit::ShaderKitPlugin;
-use world_geology::viewer::{FlyCamera, HORIZON_COLOR, ViewerPlugin, horizon_haze};
+use world_geology::viewer::{
+    FlyCamera, HORIZON_COLOR, SUN_ILLUMINANCE, ViewerPlugin, horizon_haze, sky_ambient,
+};
 use world_geology::{TerrainKitPlugin, WorldGeologyPlugin};
 
 fn main() {
@@ -18,11 +19,7 @@ fn main() {
         .add_plugins(WorldGeologyPlugin)
         .add_plugins(ViewerPlugin)
         .insert_resource(ClearColor(HORIZON_COLOR))
-        .insert_resource(GlobalAmbientLight {
-            color: Color::srgb(0.6, 0.72, 0.85),
-            brightness: 700.0,
-            ..default()
-        })
+        .insert_resource(sky_ambient())
         .add_systems(Startup, spawn_scene);
     #[cfg(feature = "standalone")]
     app.add_plugins(bevy_brp_extras::BrpExtrasPlugin::default());
@@ -51,7 +48,7 @@ fn spawn_scene(mut commands: Commands) {
     commands.spawn((
         DirectionalLight {
             color: Color::srgb(0.98, 0.95, 0.82),
-            illuminance: 7000.0,
+            illuminance: SUN_ILLUMINANCE,
             ..default()
         },
         Transform::from_xyz(0.0, 0.0, 0.0).looking_at(Vec3::new(0.35, -0.6, -0.25), Vec3::Y),

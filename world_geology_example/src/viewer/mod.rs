@@ -4,6 +4,7 @@ use std::f32::consts::FRAC_PI_2;
 use bevy::camera_controller::free_camera::{FreeCamera, FreeCameraPlugin, FreeCameraState};
 use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
 use bevy::gizmos::gizmos::Gizmos;
+use bevy::light::GlobalAmbientLight;
 use bevy::pbr::wireframe::{WireframeConfig, WireframePlugin};
 use bevy::pbr::{DistanceFog, FogFalloff};
 use bevy::prelude::*;
@@ -90,6 +91,17 @@ const TELEPORT_POINTS: [Vec3; 3] = [
 pub const HORIZON_COLOR: Color = Color::srgb(0.50, 0.64, 0.82);
 pub const HAZE_START_METRES: f32 = 200.0;
 pub const HAZE_END_METRES: f32 = 300.0;
+pub const SUN_ILLUMINANCE: f32 = 9500.0;
+pub const SKY_AMBIENT_ILLUMINANCE: f32 = 700.0;
+pub const SKY_AMBIENT_COLOR: Color = Color::srgb(0.6, 0.72, 0.85);
+
+pub fn sky_ambient() -> GlobalAmbientLight {
+    GlobalAmbientLight {
+        color: SKY_AMBIENT_COLOR,
+        brightness: SKY_AMBIENT_ILLUMINANCE,
+        ..default()
+    }
+}
 
 pub fn horizon_haze() -> DistanceFog {
     DistanceFog {
@@ -731,6 +743,28 @@ mod tests {
         assert!(
             start >= 2.0 * BLOCK_METRES,
             "the ground the camera flies over must stay clear of haze"
+        );
+    }
+
+    #[test]
+    fn the_sky_fills_the_shadows_the_sun_casts() {
+        let ratio = SUN_ILLUMINANCE / SKY_AMBIENT_ILLUMINANCE;
+        assert!(
+            ratio <= 16.0,
+            "a {ratio:.1}:1 sun to sky ratio crushes every shaded face to soot"
+        );
+        assert!(
+            ratio >= 6.0,
+            "a {ratio:.1}:1 sun to sky ratio flattens the relief into matte clay"
+        );
+        let sky = SKY_AMBIENT_COLOR.to_srgba();
+        assert!(
+            sky.blue >= sky.red,
+            "the fill stands in for the sky, so it must not be warmer than the sun"
+        );
+        assert!(
+            sky_ambient().brightness > 0.0,
+            "with no ambient the far side of every ridge goes black"
         );
     }
 
