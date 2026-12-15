@@ -5,6 +5,7 @@ use bevy::camera_controller::free_camera::{FreeCamera, FreeCameraPlugin, FreeCam
 use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
 use bevy::gizmos::gizmos::Gizmos;
 use bevy::pbr::wireframe::{WireframeConfig, WireframePlugin};
+use bevy::pbr::{DistanceFog, FogFalloff};
 use bevy::prelude::*;
 use bevy::shader::Shader;
 use bevy_shader_kit::shader_override::install_shader_override;
@@ -85,6 +86,22 @@ const TELEPORT_POINTS: [Vec3; 3] = [
     Vec3::new(-320.0, 120.0, 160.0),
     Vec3::new(240.0, 120.0, -480.0),
 ];
+
+pub const HORIZON_COLOR: Color = Color::srgb(0.50, 0.64, 0.82);
+pub const HAZE_START_METRES: f32 = 200.0;
+pub const HAZE_END_METRES: f32 = 300.0;
+
+pub fn horizon_haze() -> DistanceFog {
+    DistanceFog {
+        color: HORIZON_COLOR,
+        directional_light_color: Color::srgba(1.0, 0.95, 0.85, 0.5),
+        directional_light_exponent: 30.0,
+        falloff: FogFalloff::Linear {
+            start: HAZE_START_METRES,
+            end: HAZE_END_METRES,
+        },
+    }
+}
 
 pub struct ViewerPlugin;
 
@@ -680,6 +697,49 @@ mod tests {
         assert_eq!(
             placed.single(app.world()).expect("one camera").translation,
             TELEPORT_POINTS[1]
+        );
+    }
+
+    use crate::marching_cubes::BLOCK_METRES;
+    use crate::streaming::voxel::STREAM_RADIUS_METRES;
+    use crate::wesl_probe::{VOXEL_RENDER, constant};
+
+    #[test]
+    fn the_haze_fades_into_the_sky_it_shares() {
+        let fog = horizon_haze();
+        assert_eq!(
+            fog.color.to_srgba().to_hex(),
+            HORIZON_COLOR.to_srgba().to_hex(),
+            "terrain that hazes to another colour than the sky leaves a seam at the horizon"
+        );
+    }
+
+    #[test]
+    fn the_haze_is_opaque_before_blocks_stop_streaming() {
+        let FogFalloff::Linear { start, end } = horizon_haze().falloff else {
+            panic!("the viewer must haze linearly to match the streaming edge exactly");
+        };
+        assert!(
+            end >= STREAM_RADIUS_METRES,
+            "blocks vanish at {STREAM_RADIUS_METRES} m while the haze is still thin"
+        );
+        assert!(
+            end <= STREAM_RADIUS_METRES + BLOCK_METRES,
+            "haze closing after {} m leaves the stream edge in clear air",
+            STREAM_RADIUS_METRES + BLOCK_METRES
+        );
+        assert!(
+            start >= 2.0 * BLOCK_METRES,
+            "the ground the camera flies over must stay clear of haze"
+        );
+    }
+
+    #[test]
+    fn the_far_dither_only_punctures_opaque_haze() {
+        let inner = constant(VOXEL_RENDER, "VOXEL_HORIZON_FADE_INNER");
+        assert!(
+            inner >= HAZE_END_METRES,
+            "a dither starting at {inner} m punches holes in terrain still short of opaque haze"
         );
     }
 }
