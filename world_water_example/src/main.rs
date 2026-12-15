@@ -30,8 +30,9 @@ use world_water::ripples::{RippleField, RippleSystems};
 use world_water::{
     FftBakeReceiver, FftSwellField, OceanExclusionZone, SeaBed, SeaState, SeaViewer,
     UnderwaterPostProcess, WaterBodies, WaterBody, WaterBodyId, WaterBodyKind, WaterBodyMaterial,
-    WaterDye, WaterKitPlugin, WaterMaterial, WaterPlugin, WaterQuery, WaterSample, WaterSurface,
-    WaveSpectrumWeights, scalar_field_image, shore_vert_damp, terrain_field_image,
+    WaterDye, WaterKitPlugin, WaterMaterial, WaterPlugin, WaterQualityConfig, WaterQuery,
+    WaterSample, WaterSurface, WaveSpectrumWeights, scalar_field_image,
+    shore_vert_damp, terrain_field_image,
 };
 
 pub const WORLD_HALF: f32 = 300.0;
@@ -938,12 +939,25 @@ fn drive_viewer(cameras: Query<&GlobalTransform, With<DemoCamera>>, mut viewer: 
     viewer.position = camera.translation();
 }
 
+const WET_LENS_DRY_SECONDS: f32 = 2.0;
+
+fn next_wet_lens(current: f32, submerged: bool, dt: f32) -> f32 {
+    if submerged {
+        1.0
+    } else {
+        (current - dt / WET_LENS_DRY_SECONDS).max(0.0)
+    }
+}
+
 fn drive_underwater_post(
     time: Res<Time>,
     sea: Res<SeaState>,
     field: Res<DemoField>,
     bodies: Res<WaterBodies>,
     shared: Res<DemoWaterQuery>,
+    surface: Option<Res<WaterSurface>>,
+    materials: Option<Res<Assets<WaterMaterial>>>,
+    quality: Option<Res<WaterQualityConfig>>,
     cameras: Query<(&GlobalTransform, Option<&Projection>), With<DemoCamera>>,
     mut post: Query<&mut UnderwaterPostProcess, With<DemoCamera>>,
 ) {
@@ -956,14 +970,27 @@ fn drive_underwater_post(
     let at = camera_at.xz();
     settings.time = time.elapsed_secs();
     settings.swells = sea.effective_swells();
+    settings.shaft_steps = quality
+        .as_deref()
+        .map(|quality| quality.shaft_steps as f32)
+        .unwrap_or(settings.shaft_steps);
+    settings.terrain_field = WorldField::default();
+    if let (Some(surface), Some(materials)) = (surface.as_deref(), materials.as_deref()) {
+        if let Some(material) = materials.get(&surface.material) {
+            settings.terrain_field = material.extension.terrain_field;
+        }
+    }
     let Some(sample) = shared.query.sample(at) else {
         settings.enabled = 0;
+        settings.eye_sub = 0.0;
+        settings.wet_lens = next_wet_lens(settings.wet_lens, false, time.delta_secs());
         return;
     };
     let tide = sea.sea_level - sea.base_level;
     let still = field.surface_at(at.x, at.y).unwrap_or(sea.sea_level) + tide;
     settings.water_height = still;
     settings.eye_sub = sample.surface - camera_at.y;
+    settings.wet_lens = next_wet_lens(settings.wet_lens, settings.eye_sub > 0.0, time.delta_secs());
     settings.optics = match bodies.get(sample.body) {
         Some(body) if body.kind != WaterBodyKind::Ocean => body.material.optics,
         _ => sea.optics,
@@ -1711,6 +1738,72 @@ mod tests {
             post.water_height
         );
         assert_eq!(post.fft_on, 0.0, "no baked fft means no fft meniscus");
+    }
+
+    #[test]
+    fn the_wet_lens_dries_two_seconds_after_emergence() {
+        let (_, bodies, field) = world();
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(bodies)
+            .insert_resource(field)
+            .insert_resource(demo_sea())
+            .insert_resource(DemoWaterQuery::default())
+            .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+                std::time::Duration::from_secs_f32(0.25),
+            ))
+            .add_systems(
+                Update,
+                (rebuild_demo_water_query, drive_underwater_post).chain(),
+            );
+        let camera = app
+            .world_mut()
+            .spawn((
+                DemoCamera,
+                UnderwaterPostProcess::default(),
+                Transform::from_xyz(200.0, -1.0, 0.0),
+                GlobalTransform::from_xyz(200.0, -1.0, 0.0),
+            ))
+            .id();
+        app.update();
+        assert!(
+            app.world()
+                .get::<UnderwaterPostProcess>(camera)
+                .expect("the camera carries the post process")
+                .wet_lens
+                > 0.9,
+            "a submerged lens is fully wet"
+        );
+
+        app.world_mut()
+            .get_mut::<Transform>(camera)
+            .expect("the camera")
+            .translation
+            .y = 5.0;
+        *app.world_mut()
+            .get_mut::<GlobalTransform>(camera)
+            .expect("the camera") = GlobalTransform::from_xyz(200.0, 5.0, 0.0);
+        for _ in 0..4 {
+            app.update();
+        }
+        let half = app
+            .world()
+            .get::<UnderwaterPostProcess>(camera)
+            .expect("the camera carries the post process")
+            .wet_lens;
+        assert!(
+            (half - 0.5).abs() < 0.01,
+            "one second above the surface leaves half the film: {half}"
+        );
+        for _ in 0..4 {
+            app.update();
+        }
+        let dry = app
+            .world()
+            .get::<UnderwaterPostProcess>(camera)
+            .expect("the camera carries the post process")
+            .wet_lens;
+        assert_eq!(dry, 0.0, "the lens dries out two seconds after surfacing");
     }
 
     #[test]
