@@ -9,18 +9,14 @@ use bevy::prelude::*;
 use bevy::shader::Shader;
 use bevy_shader_kit::shader_override::install_shader_override;
 
-use crate::clipmap::CLIPMAP_RENDER_SHADER_PATH;
 use crate::marching_cubes::{
     BUILD_DENSITIES_SHADER_PATH, COLLISION_SHADER_PATH, CollisionProbeQueue, CollisionReply,
-    CollisionRequest, FOREIGN_AO_SHADER_PATH, ForeignObject, ForeignObjectAo, MC_CELLS_SHADER_PATH,
-    MC_INDICES_SHADER_PATH, MC_PREP_INDIRECT_SHADER_PATH, MC_VERTICES_SHADER_PATH, VoxelShaders,
+    CollisionRequest, MC_CELLS_SHADER_PATH, MC_INDICES_SHADER_PATH, MC_PREP_INDIRECT_SHADER_PATH,
+    MC_VERTICES_SHADER_PATH, VoxelShaders,
 };
 use crate::streaming::GeologyViewer;
 use crate::streaming::RegenerateTerrain;
-use crate::streaming::clipmap::{ClipmapDebugTint, clipmap_config, min_active_level};
 use crate::streaming::voxel::{VoxelOcclusionView, VoxelStreamer, VoxelTelemetry, key_aabb};
-use crate::world::regions::{region_name_at, teleport_points};
-use crate::{CLIPMAP_LEVELS, MacroWorld};
 
 #[derive(Component)]
 pub struct FlyCamera;
@@ -28,15 +24,11 @@ pub struct FlyCamera;
 #[derive(Component)]
 struct HudText;
 
-#[derive(Component)]
-struct AoBoulder;
-
 #[derive(Resource, Default)]
 struct DebugModes {
     wireframe: bool,
     block_bounds: bool,
     ground_collision: bool,
-    object_ao: bool,
 }
 
 #[derive(Resource, Default)]
@@ -67,12 +59,16 @@ const EMBEDDED_PREFIX: &str = "embedded://world_geology/";
 const DENSITY_LIBRARY_SHADER: &str = "embedded://world_geology/shaders/voxel/density.wesl";
 const AO_LIBRARY_SHADER: &str = "embedded://world_geology/shaders/voxel/ao.wesl";
 const COLLISION_LIBRARY_SHADER: &str = "embedded://world_geology/shaders/voxel/collision.wesl";
+const TRIPLANAR_LIBRARY_SHADER: &str = "embedded://world_geology/shaders/shading/triplanar.wesl";
+const GEOLOGY_SHADE_LIBRARY_SHADER: &str =
+    "embedded://world_geology/shaders/shading/geology_shade.wesl";
 
-const HOT_LIBRARIES: [&str; 4] = [
+const HOT_LIBRARIES: [&str; 5] = [
     DENSITY_LIBRARY_SHADER,
     AO_LIBRARY_SHADER,
     COLLISION_LIBRARY_SHADER,
-    CLIPMAP_RENDER_SHADER_PATH,
+    TRIPLANAR_LIBRARY_SHADER,
+    GEOLOGY_SHADE_LIBRARY_SHADER,
 ];
 
 const MIN_SPEED: f32 = 5.0;
@@ -80,13 +76,15 @@ const MAX_SPEED: f32 = 400.0;
 const RUN_RATIO: f32 = 4.0;
 const SPEED_STEP: f32 = 1.25;
 const LOOK_RADIANS_PER_SECOND: f32 = 1.2;
-const TELEPORT_CLEARANCE: f32 = 25.0;
 const EYE_HEIGHT: f32 = 3.0;
 const GROUND_REACH: f32 = 64.0;
 const PUSHED_TAG_BASE: u32 = 1024;
-const BOULDER_RADIUS: f32 = 1.5;
-const BOULDER_AHEAD: f32 = 8.0;
-const BOULDER_TINT: (f32, f32, f32) = (0.78, 0.74, 0.68);
+
+const TELEPORT_POINTS: [Vec3; 3] = [
+    Vec3::new(0.0, 120.0, 0.0),
+    Vec3::new(-320.0, 120.0, 160.0),
+    Vec3::new(240.0, 120.0, -480.0),
+];
 
 pub struct ViewerPlugin;
 
@@ -114,10 +112,6 @@ impl Plugin for ViewerPlugin {
                     .chain(),
             )
             .add_systems(Update, (toggle_debug_modes, reload_density_shaders, draw_block_bounds))
-            .add_systems(
-                Update,
-                (carry_ao_boulder, shade_boulder_with_ao).chain(),
-            )
             .add_systems(Update, update_hud);
     }
 }
@@ -143,27 +137,19 @@ fn adjust_speed(
 
 fn teleport(
     keys: Res<ButtonInput<KeyCode>>,
-    world: Res<MacroWorld>,
     mut cameras: Query<&mut Transform, With<FlyCamera>>,
 ) {
-    let points = teleport_points();
     let targets = [
         (KeyCode::Digit1, 0),
         (KeyCode::Digit2, 1),
         (KeyCode::Digit3, 2),
-        (KeyCode::Digit4, 3),
-        (KeyCode::Digit5, 4),
     ];
     for (key, index) in targets {
         if !keys.just_pressed(key) {
             continue;
         }
-        let (name, at) = points[index];
-        let _ = name;
-        let floor = world.ground_height(at.x, at.z) + TELEPORT_CLEARANCE;
         for mut transform in &mut cameras {
-            transform.translation = at;
-            transform.translation.y = at.y.max(floor);
+            transform.translation = TELEPORT_POINTS[index];
         }
     }
 }
@@ -202,7 +188,6 @@ fn toggle_debug_modes(
     keys: Res<ButtonInput<KeyCode>>,
     mut modes: ResMut<DebugModes>,
     mut wireframe: ResMut<WireframeConfig>,
-    mut tint: ResMut<ClipmapDebugTint>,
     mut occlusion: ResMut<VoxelOcclusionView>,
     mut regen: ResMut<RegenerateTerrain>,
 ) {
@@ -213,9 +198,6 @@ fn toggle_debug_modes(
     if keys.just_pressed(KeyCode::F3) {
         modes.block_bounds = !modes.block_bounds;
     }
-    if keys.just_pressed(KeyCode::F4) {
-        tint.0 = !tint.0;
-    }
     if keys.just_pressed(KeyCode::F5) {
         occlusion.0 = !occlusion.0;
     }
@@ -224,9 +206,6 @@ fn toggle_debug_modes(
     }
     if keys.just_pressed(KeyCode::F7) {
         modes.ground_collision = !modes.ground_collision;
-    }
-    if keys.just_pressed(KeyCode::F8) {
-        modes.object_ao = !modes.object_ao;
     }
 }
 
@@ -294,7 +273,6 @@ fn reload_density_shaders(
     let vertices = override_from_disk(&mut shaders, MC_VERTICES_SHADER_PATH, &mut missing);
     let indices = override_from_disk(&mut shaders, MC_INDICES_SHADER_PATH, &mut missing);
     let collision = override_from_disk(&mut shaders, COLLISION_SHADER_PATH, &mut missing);
-    let foreign_ao = override_from_disk(&mut shaders, FOREIGN_AO_SHADER_PATH, &mut missing);
     if !missing.is_empty() {
         status.message = format!("F9 could not read {}", missing.join(", "));
         return;
@@ -304,7 +282,7 @@ fn reload_density_shaders(
     else {
         return;
     };
-    let (Some(collision), Some(foreign_ao)) = (collision, foreign_ao) else {
+    let Some(collision) = collision else {
         return;
     };
     voxel.density = density;
@@ -313,7 +291,6 @@ fn reload_density_shaders(
     voxel.vertices = vertices;
     voxel.indices = indices;
     voxel.collision = collision;
-    voxel.foreign_ao = foreign_ao;
     regen.0 = true;
     status.message = "density.wesl reloaded".to_string();
 }
@@ -392,67 +369,6 @@ fn keep_camera_above_ground(
     }
 }
 
-fn boulder_colour(light: f32) -> Color {
-    Color::linear_rgba(
-        BOULDER_TINT.0 * light,
-        BOULDER_TINT.1 * light,
-        BOULDER_TINT.2 * light,
-        1.0,
-    )
-}
-
-fn carry_ao_boulder(
-    mut commands: Commands,
-    modes: Res<DebugModes>,
-    cameras: Option<Single<&GlobalTransform, With<FlyCamera>>>,
-    carried: Query<Entity, With<AoBoulder>>,
-    mut placed: Query<&mut Transform, With<AoBoulder>>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-) {
-    if !modes.object_ao {
-        for boulder in &carried {
-            commands.entity(boulder).despawn();
-        }
-        return;
-    }
-    let Some(camera) = cameras else {
-        return;
-    };
-    let ahead = camera.translation() + camera.forward() * BOULDER_AHEAD;
-    if let Ok(mut transform) = placed.single_mut() {
-        transform.translation = ahead;
-        return;
-    }
-    commands.spawn((
-        AoBoulder,
-        ForeignObject::new(BOULDER_RADIUS),
-        ForeignObjectAo::default(),
-        Mesh3d(meshes.add(Sphere::new(BOULDER_RADIUS))),
-        MeshMaterial3d(materials.add(StandardMaterial {
-            base_color: boulder_colour(1.0),
-            perceptual_roughness: 0.9,
-            ..default()
-        })),
-        Transform::from_translation(ahead),
-        GlobalTransform::from_translation(ahead),
-    ));
-}
-
-fn shade_boulder_with_ao(
-    boulders: Query<(&MeshMaterial3d<StandardMaterial>, &ForeignObjectAo), With<AoBoulder>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-) {
-    for (handle, ao) in &boulders {
-        let shaded = boulder_colour(ao.ambient());
-        if let Some(mut material) = materials.get_mut(handle)
-            && material.base_color != shaded
-        {
-            material.base_color = shaded;
-        }
-    }
-}
-
 fn draw_block_bounds(modes: Res<DebugModes>, streamer: Res<VoxelStreamer>, mut gizmos: Gizmos) {
     if !modes.block_bounds {
         return;
@@ -496,12 +412,10 @@ fn update_hud(
     telemetry: Res<VoxelTelemetry>,
     viewer: Res<GeologyViewer>,
     camera: Single<(Entity, &FreeCamera), With<FlyCamera>>,
-    world: Res<MacroWorld>,
     modes: Res<DebugModes>,
     occlusion: Res<VoxelOcclusionView>,
     reload: Res<DensityHotReload>,
     probe: Res<GroundProbe>,
-    boulders: Query<&ForeignObjectAo, With<AoBoulder>>,
     mut text: Single<&mut Text, With<HudText>>,
 ) {
     let (entity, camera) = *camera;
@@ -509,12 +423,8 @@ fn update_hud(
         .get(&FrameTimeDiagnosticsPlugin::FPS)
         .and_then(|d| d.smoothed())
         .unwrap_or(0.0);
-    let ground = world.ground_height(viewer.position.x, viewer.position.z);
-    let height = (viewer.position.y - ground).max(1.0);
-    let active = CLIPMAP_LEVELS.saturating_sub(min_active_level(height, &clipmap_config()));
-    let region = region_name_at(viewer.position.x, viewer.position.z);
     let rendered = format!(
-        "fps {fps:.0}   speed {:.0} m/s\nregion {region}   alt {:.0} m\nclipmap levels {active}/{CLIPMAP_LEVELS}\nvoxel pool {} occupied   {} free   empty {} (hits {})\ndrawn {}   skipped {}   evictions {}",
+        "fps {fps:.0}   speed {:.0} m/s\naltitude {:.0} m\nvoxel pool {} occupied   {} free   empty {} (hits {})\ndrawn {}   skipped {}   evictions {}",
         camera.walk_speed,
         viewer.position.y,
         telemetry.occupied,
@@ -526,7 +436,6 @@ fn update_hud(
         telemetry.evictions,
     );
     let rendered = format!("{rendered}{}", mode_line(&modes, occlusion.0));
-    let rendered = format!("{rendered}{}", boulder_line(&modes, boulders.iter().next()));
     let rendered = if modes.ground_collision {
         let probed = probe
             .floor(entity)
@@ -560,27 +469,10 @@ fn mode_line(modes: &DebugModes, occlusion: bool) -> String {
     if modes.ground_collision {
         active.push("collision");
     }
-    if modes.object_ao {
-        active.push("object ao");
-    }
     if active.is_empty() {
         return String::new();
     }
     format!("\ndebug {}", active.join(" "))
-}
-
-fn boulder_line(modes: &DebugModes, boulder: Option<&ForeignObjectAo>) -> String {
-    if !modes.object_ao {
-        return String::new();
-    }
-    match boulder {
-        Some(boulder) => format!(
-            "\nboulder occlusion {:.2}   ambient {:.2}",
-            boulder.occlusion,
-            boulder.ambient()
-        ),
-        None => "\nboulder unprobed".to_string(),
-    }
 }
 
 #[cfg(test)]
@@ -591,14 +483,14 @@ mod tests {
         DENSITY_LIBRARY_SHADER,
         AO_LIBRARY_SHADER,
         COLLISION_LIBRARY_SHADER,
-        CLIPMAP_RENDER_SHADER_PATH,
+        TRIPLANAR_LIBRARY_SHADER,
+        GEOLOGY_SHADE_LIBRARY_SHADER,
         BUILD_DENSITIES_SHADER_PATH,
         MC_CELLS_SHADER_PATH,
         MC_PREP_INDIRECT_SHADER_PATH,
         MC_VERTICES_SHADER_PATH,
         MC_INDICES_SHADER_PATH,
         COLLISION_SHADER_PATH,
-        FOREIGN_AO_SHADER_PATH,
     ];
 
     #[test]
@@ -762,185 +654,32 @@ mod tests {
         );
     }
 
-    fn boulder_app(modes: DebugModes) -> App {
+    #[test]
+    fn the_teleport_points_start_in_open_air() {
+        let config = crate::GeologyConfig::default();
+        for point in TELEPORT_POINTS {
+            assert!(
+                point.y > config.stream_ceiling(),
+                "{point:?} would drop the camera into the rock"
+            );
+        }
+    }
+
+    #[test]
+    fn pressing_a_teleport_key_moves_the_camera() {
         let mut app = App::new();
-        app.add_plugins(AssetPlugin::default())
-            .init_asset::<Mesh>()
-            .init_asset::<StandardMaterial>()
-            .insert_resource(modes);
-        app
-    }
-
-    fn fly_towards(app: &mut App, at: Vec3, facing: Quat) -> Entity {
         app.world_mut()
-            .spawn((
-                FlyCamera,
-                Transform::from_translation(at).with_rotation(facing),
-                GlobalTransform::from_translation(at) * GlobalTransform::from_rotation(facing),
-            ))
-            .id()
-    }
-
-    fn carried_boulders(world: &mut World) -> Vec<Entity> {
-        world
-            .query_filtered::<Entity, With<AoBoulder>>()
-            .iter(world)
-            .collect()
-    }
-
-    #[test]
-    fn the_boulder_hovers_ahead_of_the_camera() {
-        let mut app = boulder_app(DebugModes {
-            object_ao: true,
-            ..default()
-        });
-        fly_towards(&mut app, Vec3::new(0.0, 100.0, 0.0), Quat::IDENTITY);
-        let carry = app.world_mut().register_system(carry_ao_boulder);
-        app.world_mut().run_system(carry).unwrap();
-        let boulders = carried_boulders(app.world_mut());
-        assert_eq!(boulders.len(), 1);
-        let world = app.world();
-        assert_eq!(
-            world.entity(boulders[0]).get::<Transform>().unwrap().translation,
-            Vec3::new(0.0, 100.0, -BOULDER_AHEAD)
-        );
-        assert_eq!(
-            world.entity(boulders[0]).get::<ForeignObject>().unwrap().radius,
-            BOULDER_RADIUS
-        );
-    }
-
-    #[test]
-    fn the_boulder_follows_the_camera_without_a_second_spawn() {
-        let mut app = boulder_app(DebugModes {
-            object_ao: true,
-            ..default()
-        });
-        let camera = fly_towards(&mut app, Vec3::ZERO, Quat::IDENTITY);
-        let carry = app.world_mut().register_system(carry_ao_boulder);
-        app.world_mut().run_system(carry).unwrap();
-        let boulder = carried_boulders(app.world_mut())[0];
-        *app.world_mut()
-            .entity_mut(camera)
-            .get_mut::<GlobalTransform>()
-            .unwrap() = GlobalTransform::from_translation(Vec3::new(0.0, 40.0, 20.0));
-        app.world_mut().run_system(carry).unwrap();
-        let boulders = carried_boulders(app.world_mut());
-        assert_eq!(boulders, vec![boulder]);
-        assert_eq!(
-            app.world()
-                .entity(boulder)
-                .get::<Transform>()
-                .unwrap()
-                .translation,
-            Vec3::new(0.0, 40.0, 20.0 - BOULDER_AHEAD)
-        );
-    }
-
-    #[test]
-    fn the_boulder_walks_the_way_the_camera_looks() {
-        let mut app = boulder_app(DebugModes {
-            object_ao: true,
-            ..default()
-        });
-        fly_towards(
-            &mut app,
-            Vec3::new(5.0, 60.0, 7.0),
-            Quat::from_rotation_y(-FRAC_PI_2),
-        );
-        let carry = app.world_mut().register_system(carry_ao_boulder);
-        app.world_mut().run_system(carry).unwrap();
-        let boulders = carried_boulders(app.world_mut());
-        assert_eq!(boulders.len(), 1);
-        let placed = app
-            .world()
-            .entity(boulders[0])
-            .get::<Transform>()
-            .unwrap()
-            .translation;
-        assert!(
-            placed.distance(Vec3::new(5.0 + BOULDER_AHEAD, 60.0, 7.0)) < 1e-4,
-            "{placed:?}"
-        );
-    }
-
-    #[test]
-    fn turning_object_ao_off_despawns_the_boulder() {
-        let mut app = boulder_app(DebugModes {
-            object_ao: true,
-            ..default()
-        });
-        fly_towards(&mut app, Vec3::ZERO, Quat::IDENTITY);
-        let carry = app.world_mut().register_system(carry_ao_boulder);
-        app.world_mut().run_system(carry).unwrap();
-        assert_eq!(carried_boulders(app.world_mut()).len(), 1);
-        app.world_mut().resource_mut::<DebugModes>().object_ao = false;
-        app.world_mut().run_system(carry).unwrap();
-        assert!(carried_boulders(app.world_mut()).is_empty());
-    }
-
-    #[test]
-    fn no_camera_means_no_boulder() {
-        let mut app = boulder_app(DebugModes {
-            object_ao: true,
-            ..default()
-        });
-        let carry = app.world_mut().register_system(carry_ao_boulder);
-        app.world_mut().run_system(carry).unwrap();
-        assert!(carried_boulders(app.world_mut()).is_empty());
-    }
-
-    #[test]
-    fn an_occluded_boulder_is_shaded_darker() {
-        let mut app = boulder_app(DebugModes::default());
-        let material = app
-            .world_mut()
-            .resource_mut::<Assets<StandardMaterial>>()
-            .add(StandardMaterial::default());
-        let boulder = app
-            .world_mut()
-            .spawn((
-                AoBoulder,
-                MeshMaterial3d(material.clone()),
-                ForeignObjectAo::default(),
-            ))
-            .id();
-        let shade = app.world_mut().register_system(shade_boulder_with_ao);
-        app.world_mut().run_system(shade).unwrap();
-        assert_eq!(
-            app.world()
-                .resource::<Assets<StandardMaterial>>()
-                .get(&material)
-                .unwrap()
-                .base_color,
-            boulder_colour(1.0)
-        );
+            .spawn((FlyCamera, Transform::from_xyz(0.0, 5.0, 0.0)));
+        app.init_resource::<ButtonInput<KeyCode>>();
         app.world_mut()
-            .entity_mut(boulder)
-            .get_mut::<ForeignObjectAo>()
-            .unwrap()
-            .occlusion = 1.0;
-        app.world_mut().run_system(shade).unwrap();
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Digit2);
+        let warp = app.world_mut().register_system(teleport);
+        app.world_mut().run_system(warp).unwrap();
+        let mut placed = app.world_mut().query_filtered::<&Transform, With<FlyCamera>>();
         assert_eq!(
-            app.world()
-                .resource::<Assets<StandardMaterial>>()
-                .get(&material)
-                .unwrap()
-                .base_color,
-            boulder_colour(0.0)
+            placed.single(app.world()).expect("one camera").translation,
+            TELEPORT_POINTS[1]
         );
-    }
-
-    #[test]
-    fn the_hud_reports_the_boulder_only_while_object_ao_is_on() {
-        let modes = DebugModes {
-            object_ao: true,
-            ..default()
-        };
-        assert!(boulder_line(&DebugModes::default(), None).is_empty());
-        assert_eq!(boulder_line(&modes, None), "\nboulder unprobed");
-        let line = boulder_line(&modes, Some(&ForeignObjectAo { occlusion: 0.25 }));
-        assert!(line.contains("occlusion 0.25"), "{line}");
-        assert!(line.contains("ambient 0.75"), "{line}");
     }
 }
