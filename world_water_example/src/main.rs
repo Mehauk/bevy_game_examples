@@ -33,8 +33,8 @@ use world_water::{
 };
 
 pub const WORLD_HALF: f32 = 300.0;
-pub const FIELD_CELLS: u32 = 256;
-pub const TERRAIN_CELLS: u32 = 193;
+pub const FIELD_CELLS: u32 = 512;
+pub const TERRAIN_CELLS: u32 = 385;
 pub const SEA_LEVEL: f32 = 0.0;
 pub const RIVER_LEVEL: f32 = 3.0;
 pub const RIVER_WIDTH: f32 = 9.0;
@@ -46,10 +46,10 @@ const fn cells(count: i32) -> f32 {
     count as f32 * TERRAIN_STEP
 }
 
-pub const LAKE_CROWN: (Vec2, Vec2) = (Vec2::splat(cells(-9)), Vec2::splat(cells(9)));
-pub const LAKE_TERRACE: (Vec2, Vec2) = (vec2(cells(20), cells(-5)), vec2(cells(31), cells(5)));
-pub const LAKE_SHORE: (Vec2, Vec2) = (vec2(cells(-45), cells(-6)), vec2(cells(-35), cells(6)));
-pub const RIVER_BOUNDS: (Vec2, Vec2) = (vec2(cells(34), cells(-46)), vec2(cells(45), cells(46)));
+pub const LAKE_CROWN: (Vec2, Vec2) = (Vec2::splat(cells(-18)), Vec2::splat(cells(18)));
+pub const LAKE_TERRACE: (Vec2, Vec2) = (vec2(cells(40), cells(-10)), vec2(cells(62), cells(10)));
+pub const LAKE_SHORE: (Vec2, Vec2) = (vec2(cells(-90), cells(-12)), vec2(cells(-70), cells(12)));
+pub const RIVER_BOUNDS: (Vec2, Vec2) = (vec2(cells(68), cells(-92)), vec2(cells(90), cells(92)));
 
 const LAKE_CROWN_LEVEL: f32 = 10.5;
 const LAKE_TERRACE_LEVEL: f32 = 5.5;
@@ -106,23 +106,23 @@ impl Staircase {
         Self {
             steps: vec![
                 Step {
-                    half: cells(96),
+                    half: cells(192),
                     height: -9.0,
                 },
                 Step {
-                    half: cells(77),
+                    half: cells(154),
                     height: -3.0,
                 },
                 Step {
-                    half: cells(46),
+                    half: cells(92),
                     height: 2.0,
                 },
                 Step {
-                    half: cells(32),
+                    half: cells(64),
                     height: 7.0,
                 },
                 Step {
-                    half: cells(14),
+                    half: cells(28),
                     height: 12.0,
                 },
             ],
@@ -147,30 +147,70 @@ impl Staircase {
     }
 }
 
-impl SeaBed for Staircase {
-    fn ground_height(&self, x: f32, z: f32) -> f32 {
-        let at = Vec2::new(x, z);
+const BEACH_BAY_MODULATION: f32 = 6.0;
+const BEACH_BAY_FREQUENCY: f32 = 0.025;
+const BEACH_START: f32 = -144.0;
+const BEACH_BERM_END: f32 = -158.0;
+const BEACH_SWASH_END: f32 = -195.0;
+const BEACH_SHELF_END: f32 = -280.0;
+const BEACH_BERM_TOP: f32 = 2.0;
+const BEACH_BERM_FOOT: f32 = 0.8;
+const BEACH_SWASH_SLOPE: f32 = 0.8 / 18.0;
+const BEACH_SHELF_FLOOR: f32 = -9.0;
+const BEACH_SANDBAR_HEIGHT: f32 = 0.55;
+const BEACH_SANDBAR_CENTRE: f32 = -215.0;
+const BEACH_SANDBAR_WIDTH: f32 = 10.0;
+
+fn smooth_unit(t: f32) -> f32 {
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn beach_height(x: f32, z: f32) -> Option<f32> {
+    let bx = x + BEACH_BAY_MODULATION * (z * BEACH_BAY_FREQUENCY).sin();
+    if bx > BEACH_START {
+        return None;
+    }
+    if bx >= BEACH_BERM_END {
+        let t = (BEACH_START - bx) / (BEACH_START - BEACH_BERM_END);
+        return Some(BEACH_BERM_TOP - (BEACH_BERM_TOP - BEACH_BERM_FOOT) * smooth_unit(t));
+    }
+    if bx >= BEACH_SWASH_END {
+        return Some(BEACH_BERM_FOOT + BEACH_SWASH_SLOPE * (bx - BEACH_BERM_END));
+    }
+    if bx >= BEACH_SHELF_END {
+        let swash_foot = BEACH_BERM_FOOT + BEACH_SWASH_SLOPE * (BEACH_SWASH_END - BEACH_BERM_END);
+        let t = (BEACH_SWASH_END - bx) / (BEACH_SWASH_END - BEACH_SHELF_END);
+        let base = swash_foot + (BEACH_SHELF_FLOOR - swash_foot) * smooth_unit(t);
+        let offset = (bx - BEACH_SANDBAR_CENTRE) / BEACH_SANDBAR_WIDTH;
+        return Some(base + BEACH_SANDBAR_HEIGHT * (-(offset * offset)).exp());
+    }
+    Some(BEACH_SHELF_FLOOR)
+}
+
+impl Staircase {
+    fn terrace_height(&self, x: f32, z: f32) -> f32 {
         let mut height = self.steps.first().map(|step| step.height).unwrap_or(0.0);
         for step in &self.steps {
             if x.abs() <= step.half && z.abs() <= step.half {
                 height = step.height;
             }
         }
+        beach_height(x, z).unwrap_or(height)
+    }
+}
+
+impl SeaBed for Staircase {
+    fn ground_height(&self, x: f32, z: f32) -> f32 {
+        let at = Vec2::new(x, z);
         self.pits
             .iter()
             .filter(|pit| pit.holds(at))
             .map(|pit| pit.floor)
-            .fold(height, f32::min)
+            .fold(self.terrace_height(x, z), f32::min)
     }
 
     fn spill_height(&self, x: f32, z: f32) -> f32 {
-        let mut height = self.steps.first().map(|step| step.height).unwrap_or(0.0);
-        for step in &self.steps {
-            if x.abs() <= step.half && z.abs() <= step.half {
-                height = step.height;
-            }
-        }
-        height
+        self.terrace_height(x, z)
     }
 
     fn texel(&self) -> Vec2 {
@@ -183,11 +223,11 @@ pub struct RiverRoute(pub SampledSpline);
 
 pub fn river_knots() -> Vec<Vec3> {
     [
-        (122.0, -cells(46)),
+        (122.0, -cells(92)),
         (130.0, -70.0),
         (116.0, 0.0),
         (130.0, 70.0),
-        (122.0, cells(46)),
+        (122.0, cells(92)),
     ]
     .into_iter()
     .map(|(x, z)| Vec3::new(x, RIVER_LEVEL, z))
@@ -1149,6 +1189,58 @@ mod tests {
     }
 
     #[test]
+    fn the_west_beach_meets_the_terrace_and_crosses_the_sea_level() {
+        let staircase = Staircase::terrace();
+        assert!(
+            (staircase.ground_height(-144.0, 0.0) - BEACH_BERM_TOP).abs() < 1.0e-4,
+            "the berm starts level with the +2 terrace"
+        );
+        assert!(
+            (staircase.ground_height(-158.0, 0.0) - BEACH_BERM_FOOT).abs() < 1.0e-4,
+            "the berm foot meets the swash ramp"
+        );
+        assert!(
+            staircase.ground_height(-176.0, 0.0).abs() < 1.0e-4,
+            "the swash ramp crosses SEA_LEVEL near x = -176"
+        );
+        assert!(staircase.ground_height(-170.0, 0.0) > 0.0);
+        assert!(staircase.ground_height(-185.0, 0.0) < 0.0);
+        assert!(
+            (staircase.ground_height(-290.0, 0.0) - BEACH_SHELF_FLOOR).abs() < 1.0e-4,
+            "the shelf settles onto the outer step"
+        );
+    }
+
+    #[test]
+    fn the_submerged_sandbar_shoals_the_shelf() {
+        let staircase = Staircase::terrace();
+        let crest = staircase.ground_height(-215.0, 0.0);
+        assert!(crest < 0.0, "the bar stays submerged: {crest}");
+        assert!(
+            crest > -1.6,
+            "the bar shoals the shelf to about a metre: {crest}"
+        );
+        assert!(
+            crest > staircase.ground_height(-240.0, 0.0),
+            "the bar stands proud of the shelf beyond it"
+        );
+    }
+
+    #[test]
+    fn the_beach_bay_curves_the_shoreline_with_z() {
+        let staircase = Staircase::terrace();
+        let bay = std::f32::consts::FRAC_PI_2 / BEACH_BAY_FREQUENCY;
+        assert!(
+            staircase.ground_height(-176.0, bay) > 0.0,
+            "the modulation runs the beach seaward where it peaks"
+        );
+        assert!(
+            staircase.ground_height(-176.0, -bay) < 0.0,
+            "and floods the same x where it dips, curving the shoreline"
+        );
+    }
+
+    #[test]
     fn every_lake_floats_above_its_bed() {
         let (_, bodies, field) = world();
         for (centre, level) in [
@@ -1542,10 +1634,17 @@ mod tests {
     #[test]
     fn the_open_water_around_the_terrace_never_runs_aground() {
         let (_, _, field) = world();
-        let bend = |unit: f32| 180.0 * unit.signum() * unit.abs().powf(0.4);
-        for angle in 0..16 {
-            let theta = angle as f32 * std::f32::consts::TAU / 16.0;
-            let at = Vec2::new(bend(theta.cos()), bend(theta.sin()));
+        let mut ring = Vec::new();
+        for step in 0..=8 {
+            let along = -240.0 + step as f32 * 60.0;
+            ring.push(Vec2::new(-200.0, along));
+            ring.push(Vec2::new(240.0, along));
+            if along >= -190.0 {
+                ring.push(Vec2::new(along, -240.0));
+                ring.push(Vec2::new(along, 240.0));
+            }
+        }
+        for at in ring {
             assert!(
                 field.surface_at(at.x, at.y).is_some(),
                 "the ring of sea outside the terrace, at {at}"
