@@ -1908,7 +1908,7 @@ mod tests {
         let sea_material = water.add(WaterMaterial {
             extension: WaterMaterialExt {
                 params: WaterParams {
-                    swell_edge_length: 64.0,
+                    clipmap_base_step: 0.5,
                     ocean_body: 1.0,
                     ..default()
                 },
@@ -1944,7 +1944,7 @@ mod tests {
             .get(&body_material)
             .expect("the body material");
         assert_eq!(
-            material.extension.params.swell_edge_length, 0.0,
+            material.extension.params.clipmap_base_step, 0.0,
             "an inland surface is not a clipmap ring and must not borrow the ring's swell step"
         );
         assert_eq!(
