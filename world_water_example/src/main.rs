@@ -38,11 +38,11 @@ use world_water::ripples::{RippleField, RippleSystems};
 use world_water::{
     FftBakeReceiver, FftSwellField, OceanExclusionZone, SeaBed, SeaState, SeaViewer, SweField,
     SweFieldUniform, SweSprayView, SweSpring, UnderwaterPostProcess, WaterBodies, WaterBody,
-    WaterBodyId,
-    WaterBodyKind, WaterBodyMaterial, WaterDye, WaterKitPlugin, WaterMaterial, WaterPlugin,
-    WaterQualityConfig, WaterQuery, WaterSample, WaterSurface, WaterVtAtlas, WakeSet,
-    WaveSpectrumWeights, VtAtlasConfig, coast_swash_at, scalar_field_image, sea_surface_offset,
-    shore_vert_damp, terrain_field_image, wake_height_at,
+    WaterBodyId, WaterBodyKind, WaterBodyMaterial, WaterCoast, WaterDye, WaterKitPlugin,
+    WaterMaterial, WaterParams, WaterPlugin, WaterQualityConfig, WaterQuery,
+    SurfaceWaveGrid, WaterSample, WaterSurface, WaterVtAtlas, WakeSet, WaveSpectrumWeights,
+    VtAtlasConfig, coast_swash_at, scalar_field_image, sea_surface_offset, shore_vert_damp,
+    terrain_field_image, wake_height_at,
 };
 use world_water::wake::WakeField;
 
@@ -701,6 +701,8 @@ fn demo_sea() -> SeaState {
     SeaState {
         base_level: SEA_LEVEL,
         sea_level: SEA_LEVEL,
+        wave_energy: 0.6,
+        swash_amplitude: 0.4,
         ..default()
     }
 }
@@ -718,6 +720,7 @@ impl Plugin for DemoPlugin {
             .insert_resource(RiverRoute(route))
             .insert_resource(DemoWaterQuery::default())
             .init_resource::<SkyIbIBake>()
+            .init_resource::<DisplacementProbe>()
             .add_systems(Startup, (spawn_terrain, spawn_body_surfaces))
             .add_systems(
                 Update,
@@ -731,6 +734,7 @@ impl Plugin for DemoPlugin {
                     drive_viewer,
                     drive_underwater_post,
                     arrow_key_look,
+                    probe_water_displacement,
                 )
                     .chain(),
             )
@@ -922,10 +926,14 @@ fn sync_sky_sun(
 pub struct TerrainWetParams {
     pub water_height: f32,
     pub wetness_height: f32,
+    pub time: f32,
+    pub pad: f32,
 }
 
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
 pub struct TerrainWetExt {
+    #[uniform(100)]
+    pub params: WaterParams,
     #[uniform(114)]
     pub terrain_field: WorldField,
     #[texture(115, sample_type = "float", filterable = false)]
@@ -942,11 +950,14 @@ pub struct TerrainWetExt {
     pub swe_foam: Handle<Image>,
     #[uniform(127)]
     pub swe_field: SweFieldUniform,
+    #[uniform(120)]
+    pub coast_settings: WaterCoast,
 }
 
 impl Default for TerrainWetExt {
     fn default() -> Self {
         Self {
+            params: default(),
             terrain_field: default(),
             terrain_height: default(),
             flood_field: default(),
@@ -954,10 +965,13 @@ impl Default for TerrainWetExt {
             wet: TerrainWetParams {
                 water_height: f32::MIN,
                 wetness_height: f32::MIN,
+                time: 0.0,
+                pad: 0.0,
             },
             swe_depth: default(),
             swe_foam: default(),
             swe_field: default(),
+            coast_settings: default(),
         }
     }
 }
@@ -1018,6 +1032,7 @@ fn spawn_terrain(
 }
 
 fn sync_terrain_wetness(
+    time: Res<Time>,
     sea: Res<SeaState>,
     swe: Res<SweField>,
     handles: Query<&MeshMaterial3d<TerrainWetMaterial>>,
@@ -1026,12 +1041,26 @@ fn sync_terrain_wetness(
     let wet = TerrainWetParams {
         water_height: sea.sea_level,
         wetness_height: sea.wetness_height,
+        time: time.elapsed_secs(),
+        pad: 0.0,
     };
+    let params = WaterParams {
+        time: time.elapsed_secs(),
+        water_height: sea.sea_level,
+        ..default()
+    };
+    let coast = sea.coast_uniform();
     let field = swe.field_uniform();
     for handle in &handles {
         let Some(mut material) = materials.get_mut(&handle.0) else {
             continue;
         };
+        if material.extension.params != params {
+            material.extension.params = params;
+        }
+        if material.extension.coast_settings != coast {
+            material.extension.coast_settings = coast;
+        }
         if material.extension.wet != wet {
             material.extension.wet = wet;
         }
@@ -1279,6 +1308,160 @@ fn sample_demo_water(
             &mut samples,
         );
     }
+}
+
+const PROBE_INTERVAL: f32 = 0.1;
+const PROBE_RADIUS: f32 = 80.0;
+const PROBE_SPACING: f32 = 2.0;
+const PROBE_SPIKE_FLOOR: f32 = 1.0;
+const PROBE_SPIKE_MARGIN: f32 = 1.6;
+const PROBE_STAMP_LIMIT: f32 = 0.4;
+const PROBE_COOLDOWN: f32 = 3.0;
+const PROBE_HEARTBEAT: f32 = 5.0;
+const PROBE_WINDOW: i32 = 9;
+const PROBE_WINDOW_STEP: f32 = 4.0;
+
+#[derive(Resource, Default, Clone, Copy)]
+pub struct DisplacementProbe {
+    pub clock: f32,
+    pub cooldown: f32,
+    pub heartbeat: f32,
+    pub samples: u32,
+    pub limit: f32,
+    pub worst_at: Vec2,
+    pub worst_swell: f32,
+    pub worst_wake: f32,
+    pub worst_total: f32,
+    pub stamp_peak: f32,
+    pub stamp_peak_at: Vec2,
+    pub grid_live: bool,
+}
+
+fn probe_water_displacement(
+    time: Res<Time>,
+    sea: Res<SeaState>,
+    viewer: Res<SeaViewer>,
+    wakes: Option<Res<WakeField>>,
+    grid: Res<SurfaceWaveGrid>,
+    mut probe: ResMut<DisplacementProbe>,
+) {
+    let dt = time.delta_secs();
+    probe.clock += dt;
+    probe.cooldown = (probe.cooldown - dt).max(0.0);
+    if probe.clock < PROBE_INTERVAL {
+        return;
+    }
+    probe.clock -= PROBE_INTERVAL;
+
+    let elapsed = time.elapsed_secs();
+    let blank = WakeSet::default();
+    let wake_set: &WakeSet = match wakes.as_deref() {
+        Some(field) => &field.set,
+        None => &blank,
+    };
+    let centre = viewer.position.xz();
+    let limit = sea.max_crest_height() * PROBE_SPIKE_MARGIN + PROBE_SPIKE_FLOOR;
+    let mut scan = DisplacementProbe {
+        limit,
+        grid_live: grid.size > 0,
+        ..default()
+    };
+
+    let reach = (PROBE_RADIUS / PROBE_SPACING) as i32;
+    for iz in -reach..=reach {
+        for ix in -reach..=reach {
+            let at = centre + vec2(ix as f32, iz as f32) * PROBE_SPACING;
+            let swell = sea.fft_wave_height_at(at.x, at.y, elapsed).unwrap_or(0.0);
+            let wake = wake_height_at(wake_set, at);
+            let total = swell + wake;
+            scan.samples += 1;
+            if total.abs() > scan.worst_total.abs() {
+                scan.worst_at = at;
+                scan.worst_swell = swell;
+                scan.worst_wake = wake;
+                scan.worst_total = total;
+            }
+        }
+    }
+
+    let texel = grid.texel();
+    if texel > 0.0 {
+        let origin = grid.bounds_min();
+        let size = grid.size.max(1);
+        for (index, value) in grid.impulse().iter().enumerate() {
+            if value.abs() > scan.stamp_peak.abs() {
+                scan.stamp_peak = *value;
+                scan.stamp_peak_at = origin
+                    + vec2(
+                        (index % size) as f32 * texel + texel * 0.5,
+                        (index / size) as f32 * texel + texel * 0.5,
+                    );
+            }
+        }
+    }
+
+    let breached =
+        scan.worst_total.abs() > scan.limit || scan.stamp_peak.abs() > PROBE_STAMP_LIMIT;
+    let cold = probe.cooldown <= 0.0;
+    scan.heartbeat = probe.heartbeat + PROBE_INTERVAL;
+    *probe = scan;
+    if breached && cold {
+        probe.cooldown = PROBE_COOLDOWN;
+        report_displacement_spike(&sea, wake_set, elapsed, &probe);
+    }
+    if probe.heartbeat >= PROBE_HEARTBEAT {
+        probe.heartbeat = 0.0;
+        info!(
+            "water displacement probe total={:.3}m limit={:.2}m at=({:.1},{:.1}) swell={:.3} wake={:.3} stamp={:.4} at=({:.1},{:.1}) grid_live={} samples={}",
+            probe.worst_total,
+            probe.limit,
+            probe.worst_at.x,
+            probe.worst_at.y,
+            probe.worst_swell,
+            probe.worst_wake,
+            probe.stamp_peak,
+            probe.stamp_peak_at.x,
+            probe.stamp_peak_at.y,
+            probe.grid_live,
+            probe.samples,
+        );
+    }
+}
+
+fn surface_height_at(sea: &SeaState, wakes: &WakeSet, at: Vec2, elapsed: f32) -> f32 {
+    sea.fft_wave_height_at(at.x, at.y, elapsed).unwrap_or(0.0) + wake_height_at(wakes, at)
+}
+
+fn report_displacement_spike(
+    sea: &SeaState,
+    wakes: &WakeSet,
+    elapsed: f32,
+    probe: &DisplacementProbe,
+) {
+    let half = PROBE_WINDOW / 2;
+    let mut window = String::new();
+    for row in (-half..=half).rev() {
+        for col in -half..=half {
+            let at = probe.worst_at + vec2(col as f32, row as f32) * PROBE_WINDOW_STEP;
+            window.push_str(&format!("{:>6.2}", surface_height_at(sea, wakes, at, elapsed)));
+        }
+        window.push('\n');
+    }
+    warn!(
+        "water displacement spike total={:.2}m limit={:.2}m at=({:.1},{:.1}) swell={:.2} wake={:.2} stamp={:.3} at=({:.1},{:.1}) grid_live={} samples={}\n{}",
+        probe.worst_total,
+        probe.limit,
+        probe.worst_at.x,
+        probe.worst_at.y,
+        probe.worst_swell,
+        probe.worst_wake,
+        probe.stamp_peak,
+        probe.stamp_peak_at.x,
+        probe.stamp_peak_at.y,
+        probe.grid_live,
+        probe.samples,
+        window,
+    );
 }
 
 const BOW_RIPPLE_SPACING: f32 = 3.0;
@@ -1810,6 +1993,14 @@ mod tests {
         assert!(shader.contains("const WET_DARKEN: f32 = 0.44;"));
         assert!(shader.contains("const WET_ROUGHNESS: f32 = 0.06;"));
         assert!(shader.contains("const WET_REFLECTANCE: f32 = 0.65;"));
+        assert!(
+            shader.contains("coast_backwash_foam(lap, pbr_input.world_position.xz)"),
+            "the draining bore leaves its ribs on the sand, not only on the water"
+        );
+        assert!(
+            shader.contains("coast_wave("),
+            "the sand reads the same swash phase the sea is running"
+        );
     }
 
     #[test]
