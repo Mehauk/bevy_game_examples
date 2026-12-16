@@ -40,10 +40,11 @@ use world_water::{
     SweFieldUniform, SweSprayView, SweSpring, UnderwaterPostProcess, WaterBodies, WaterBody,
     WaterBodyId,
     WaterBodyKind, WaterBodyMaterial, WaterDye, WaterKitPlugin, WaterMaterial, WaterPlugin,
-    WaterQualityConfig, WaterQuery, WaterSample, WaterSurface, WaterVtAtlas, WaveSpectrumWeights,
-    VtAtlasConfig, coast_swash_at, scalar_field_image, sea_surface_offset, shore_vert_damp,
-    terrain_field_image,
+    WaterQualityConfig, WaterQuery, WaterSample, WaterSurface, WaterVtAtlas, WakeSet,
+    WaveSpectrumWeights, VtAtlasConfig, coast_swash_at, scalar_field_image, sea_surface_offset,
+    shore_vert_damp, terrain_field_image, wake_height_at,
 };
+use world_water::wake::WakeField;
 
 pub const WORLD_HALF: f32 = 300.0;
 pub const FIELD_CELLS: u32 = 512;
@@ -581,6 +582,7 @@ impl DemoField {
         sea: &SeaState,
         bed: B,
         baked: &BakedSwell,
+        wakes: &WakeSet,
         time: f32,
     ) -> WaterQuery {
         let surface = self.surface.clone();
@@ -600,6 +602,7 @@ impl DemoField {
         let coast = sea.coast_uniform();
         let coast_on = sea.coast_enabled;
         let swash_on = coast_on && sea.swells_enabled;
+        let wakes = *wakes;
         let spec = WorldGridSpec::new(resolution, bounds_min, size);
         let swell_at = move |at: Vec2| -> f32 {
             if !use_fft {
@@ -627,7 +630,12 @@ impl DemoField {
             } else {
                 0.0
             };
-            sea_surface_offset(swell_at(at) * damp, swash, rest)
+            let swell = if open_sea {
+                swell_at(at) + wake_height_at(&wakes, at)
+            } else {
+                swell_at(at)
+            };
+            sea_surface_offset(swell * damp, swash, rest)
         };
         let mut query = WaterQuery::new();
         query.push(move |at| {
@@ -1240,13 +1248,20 @@ fn rebuild_demo_water_query(
     sea: Res<SeaState>,
     field: Res<DemoField>,
     staircase: Res<Staircase>,
+    wakes: Option<Res<WakeField>>,
     bake: Option<Res<FftBakeReceiver>>,
     mut baked: Local<BakedSwell>,
     mut shared: ResMut<DemoWaterQuery>,
 ) {
     baked.carry(&sea, bake.is_some());
     shared.fft_live = baked.swell.is_some();
-    shared.query = field.water_query(&sea, (*staircase).clone(), &baked, time.elapsed_secs());
+    let blank = WakeSet::default();
+    let wakes: &WakeSet = match wakes.as_deref() {
+        Some(field) => &field.set,
+        None => &blank,
+    };
+    let bed = (*staircase).clone();
+    shared.query = field.water_query(&sea, bed, &baked, wakes, time.elapsed_secs());
 }
 
 fn sample_demo_water(
@@ -1647,10 +1662,10 @@ fn spawn_view(
 mod tests {
     use super::*;
     use bevy::time::TimeUpdateStrategy;
-    use world_water::boat::patrol_circuit;
+    use world_water::boat::{HULL_BEAM, patrol_circuit};
     use world_water::{
-        BodyOverrideChannels, FftWaterParams, RippleSet, SwellSet, SwellWave, WakeSet,
-        WaterMaterialExt, WaterParams, WaveSpectrumWeights,
+        BodyOverrideChannels, FftWaterParams, KELVIN_SLOPE, RippleSet, SwellSet, SwellWave,
+        WakeHead, WakeNode, WakeSet, WaterMaterialExt, WaterParams, WaveSpectrumWeights,
     };
 
     fn world() -> (Staircase, WaterBodies, DemoField) {
@@ -1833,7 +1848,13 @@ mod tests {
             (surface - (RIVER_HEAD + RIVER_MOUTH) * 0.5).abs() < 0.6,
             "the mid-river surface rides the middle of the slope: {surface}"
         );
-        let query = field.water_query(&demo_sea(), staircase.clone(), &BakedSwell::default(), 0.0);
+        let query = field.water_query(
+            &demo_sea(),
+            staircase.clone(),
+            &BakedSwell::default(),
+            &WakeSet::default(),
+            0.0,
+        );
         let sample = query.sample(on_course).expect("the river is water");
         assert!(
             sample.velocity.length() > 0.5,
@@ -1915,7 +1936,13 @@ mod tests {
         let at = Vec2::new(200.0, 0.0);
         let readings: Vec<(f32, f32, f32)> = (0..12)
             .map(|hour| {
-                let query = field.water_query(&sea, staircase.clone(), &baked, hour as f32);
+                let query = field.water_query(
+                    &sea,
+                    staircase.clone(),
+                    &baked,
+                    &WakeSet::default(),
+                    hour as f32,
+                );
                 let stern = query.sample(at).expect("open sea");
                 let bow = query.sample(at + Vec2::Y * HULL_LENGTH).expect("open sea");
                 (
@@ -1955,7 +1982,7 @@ mod tests {
             for hour in 0..4 {
                 let time = hour as f32;
                 let sampled = field
-                    .water_query(&sea, staircase.clone(), &baked, time)
+                    .water_query(&sea, staircase.clone(), &baked, &WakeSet::default(), time)
                     .sample(at)
                     .expect("open sea");
                 let rendered = sea.shore_surface_height_at(&staircase, at.x, at.y, time);
@@ -1982,11 +2009,17 @@ mod tests {
             .map(|hour| {
                 let time = hour as f32;
                 let with = field
-                    .water_query(&coasted, staircase.clone(), &baked, time)
+                    .water_query(&coasted, staircase.clone(), &baked, &WakeSet::default(), time)
                     .sample(surf)
                     .expect("the surf is water");
                 let without = field
-                    .water_query(&beachless, staircase.clone(), &baked, time)
+                    .water_query(
+                        &beachless,
+                        staircase.clone(),
+                        &baked,
+                        &WakeSet::default(),
+                        time,
+                    )
                     .sample(surf)
                     .expect("the surf is water");
                 (with.surface, without.surface)
@@ -1997,6 +2030,68 @@ mod tests {
                 .iter()
                 .any(|(with, without)| (with - without).abs() > 0.01),
             "the swash a hull rides must be the swash the coast draws: {readings:?}"
+        );
+    }
+
+    fn a_run_past(bow: Vec2) -> WakeSet {
+        let mut set = WakeSet {
+            time: 3.0,
+            ..default()
+        };
+        for index in 0..12 {
+            set.nodes[index] = WakeNode {
+                position: bow - Vec2::Y * (index as f32 * 4.0),
+                tangent: Vec2::Y,
+                birth: 3.0 - index as f32 * 0.7,
+                speed: 6.0,
+                arc: index as f32 * 4.0,
+                beam: HULL_BEAM,
+            };
+        }
+        set.heads[0] = WakeHead {
+            first: 0,
+            count: 12,
+            beam: HULL_BEAM,
+            length: HULL_LENGTH,
+            lifetime: 25.0,
+            arm_slope: KELVIN_SLOPE,
+            width: 1.0,
+            chop: 0.8,
+            gain: 0.85,
+            full_speed: 6.0,
+            reach: 12.0 * 4.0 + 30.0,
+            ..default()
+        };
+        set
+    }
+
+    #[test]
+    fn the_wake_reaches_the_query() {
+        let (staircase, _, field) = world();
+        let sea = demo_sea();
+        let baked = BakedSwell::default();
+        let wake = a_run_past(Vec2::new(200.0, 0.0));
+        let calm = WakeSet::default();
+        let trail = Vec2::new(200.0, -8.0);
+        let readings: Vec<(f32, f32)> = (0..6)
+            .map(|hour| {
+                let time = hour as f32;
+                let riding = field
+                    .water_query(&sea, staircase.clone(), &baked, &wake, time)
+                    .sample(trail)
+                    .expect("open sea");
+                let flat = field
+                    .water_query(&sea, staircase.clone(), &baked, &calm, time)
+                    .sample(trail)
+                    .expect("open sea");
+                (riding.surface, flat.surface)
+            })
+            .collect();
+        assert!(
+            readings
+                .iter()
+                .any(|(riding, flat)| (riding - flat).abs() > 0.01),
+            "a hull must ride the wake the shader draws: {readings:?}"
         );
     }
 
@@ -2024,7 +2119,13 @@ mod tests {
     #[test]
     fn an_inland_sample_reports_its_own_body_and_depth() {
         let (staircase, _, field) = world();
-        let query = field.water_query(&demo_sea(), staircase.clone(), &BakedSwell::default(), 0.0);
+        let query = field.water_query(
+            &demo_sea(),
+            staircase.clone(),
+            &BakedSwell::default(),
+            &WakeSet::default(),
+            0.0,
+        );
         let lake = Vec2::ZERO;
         let sample = query.sample(lake).expect("the crown lake is water");
         assert_eq!(sample.body, WaterBodyId(1));
