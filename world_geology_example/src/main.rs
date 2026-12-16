@@ -3,7 +3,8 @@ use bevy::{
 };
 use bevy_shader_kit::ShaderKitPlugin;
 use world_geology::viewer::{
-    FlyCamera, HORIZON_COLOR, SUN_ILLUMINANCE, ViewerPlugin, horizon_haze, sky_ambient,
+    FlyCamera, HORIZON_COLOR, SUN_ILLUMINANCE, SUNLIGHT_DIRECTION, ViewerPlugin, horizon_haze,
+    sky::sky_box, sky::sky_cubemap, sky_ambient,
 };
 use world_geology::{TerrainKitPlugin, WorldGeologyPlugin};
 
@@ -26,11 +27,13 @@ fn main() {
     app.run();
 }
 
-fn spawn_scene(mut commands: Commands) {
+fn spawn_scene(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
+    let horizon = images.add(sky_cubemap());
     commands.spawn((
         Name::new("FlyCamera"),
         Camera3d::default(),
         horizon_haze(),
+        sky_box(horizon),
         Tonemapping::AcesFitted,
         Projection::Perspective(PerspectiveProjection {
             far: 2000.0,
@@ -51,6 +54,6 @@ fn spawn_scene(mut commands: Commands) {
             illuminance: SUN_ILLUMINANCE,
             ..default()
         },
-        Transform::from_xyz(0.0, 0.0, 0.0).looking_at(Vec3::new(0.35, -0.6, -0.25), Vec3::Y),
+        Transform::from_xyz(0.0, 0.0, 0.0).looking_at(SUNLIGHT_DIRECTION, Vec3::Y),
     ));
 }
