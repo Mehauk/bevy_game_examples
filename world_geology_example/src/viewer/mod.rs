@@ -95,7 +95,7 @@ pub const HAZE_START_METRES: f32 = 200.0;
 pub const HAZE_END_METRES: f32 = 300.0;
 pub const SUNLIGHT_DIRECTION: Vec3 = Vec3::new(0.35, -0.6, -0.25);
 pub const SUN_ILLUMINANCE: f32 = 9500.0;
-pub const SKY_AMBIENT_ILLUMINANCE: f32 = 700.0;
+pub const SKY_AMBIENT_ILLUMINANCE: f32 = 1200.0;
 pub const SKY_AMBIENT_COLOR: Color = Color::srgb(0.6, 0.72, 0.85);
 
 pub fn sky_ambient() -> GlobalAmbientLight {
