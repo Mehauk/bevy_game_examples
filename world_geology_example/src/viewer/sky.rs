@@ -7,11 +7,12 @@ use bevy::{
         Extent3d, TextureDimension, TextureFormat, TextureViewDescriptor, TextureViewDimension,
     },
 };
-use bevy_shader_kit::math::smoothstep;
+use bevy_shader_kit::math::{lerp, smoothstep};
+use bevy_shader_kit::noise3d::noise_texel_value;
 
 use super::{HORIZON_COLOR, SUNLIGHT_DIRECTION};
 
-pub const SKY_FACE_TEXELS: u32 = 128;
+pub const SKY_FACE_TEXELS: u32 = 256;
 
 const ZENITH: [f32; 3] = [0.14, 0.36, 0.74];
 const SUN_TINT: [f32; 3] = [1.0, 0.93, 0.78];
@@ -19,9 +20,21 @@ const HAZE_BAND: f32 = 0.22;
 const GRADIENT_CURVE: f32 = 0.7;
 const SUN_GLOW_POWER: f32 = 6.0;
 const SUN_GLOW_GAIN: f32 = 0.3;
-const SUN_DISC_POWER: f32 = 900.0;
-const SUN_DISC_GAIN: f32 = 1.2;
+const SUN_DISC_POWER: f32 = 1600.0;
+const SUN_DISC_GAIN: f32 = 1.4;
 const SUN_LIFT: f32 = 0.06;
+
+const CLOUD_SEED: u64 = 0x5C10_8D1E_9F33_0A77;
+const CLOUD_OCTAVES: usize = 5;
+const CLOUD_FREQUENCY: f32 = 5.5;
+const CLOUD_COVERAGE: f32 = 0.63;
+const CLOUD_EDGE: f32 = 0.07;
+const CLOUD_LIFT: f32 = 0.12;
+const CLOUD_CORE: [f32; 3] = [0.60, 0.65, 0.72];
+const CLOUD_RIM: [f32; 3] = [0.90, 0.91, 0.93];
+const CLOUD_SCATTER_POWER: f32 = 5.0;
+const CLOUD_SCATTER_GAIN: f32 = 0.25;
+const LATTICE_ORIGIN: i32 = 512;
 
 fn haze() -> [f32; 3] {
     let s = HORIZON_COLOR.to_srgba();
@@ -40,19 +53,101 @@ pub fn sunward() -> Vec3 {
     -SUNLIGHT_DIRECTION.normalize()
 }
 
-pub fn sky_rgb(direction: Vec3) -> [f32; 3] {
-    let up = direction.y;
-    let lift = smoothstep(0.0, HAZE_BAND, up).powf(GRADIENT_CURVE);
+pub fn sun_towards(direction: Vec3) -> f32 {
+    direction.normalize().dot(sunward()).max(0.0)
+}
+
+pub fn clear_sky(direction: Vec3) -> [f32; 3] {
+    let lift = smoothstep(0.0, HAZE_BAND, direction.y).powf(GRADIENT_CURVE);
     let base = blend(haze(), ZENITH, lift);
-    let towards = direction.normalize().dot(sunward()).max(0.0);
+    let towards = sun_towards(direction);
     let glow = towards.powf(SUN_GLOW_POWER) * SUN_GLOW_GAIN;
     let disc = towards.powf(SUN_DISC_POWER) * SUN_DISC_GAIN;
-    let bloom = (glow + disc) * smoothstep(0.0, SUN_LIFT, up);
+    let bloom = (glow + disc) * smoothstep(0.0, SUN_LIFT, direction.y);
     [
         base[0] + bloom * SUN_TINT[0],
         base[1] + bloom * SUN_TINT[1],
         base[2] + bloom * SUN_TINT[2],
     ]
+}
+
+fn lattice(cell: IVec3) -> f32 {
+    let texel = (cell + IVec3::splat(LATTICE_ORIGIN)).as_uvec3();
+    (noise_texel_value(CLOUD_SEED, 0, 0, texel) + 1.0) * 0.5
+}
+
+fn cloud_noise(sample: Vec3) -> f32 {
+    let origin = sample.floor();
+    let base = IVec3::new(origin.x as i32, origin.y as i32, origin.z as i32);
+    let t = (sample - origin).map(|v| v * v * (3.0 - 2.0 * v));
+    let corner = |dx: i32, dy: i32, dz: i32| lattice(base + IVec3::new(dx, dy, dz));
+    let low = lerp(
+        lerp(corner(0, 0, 0), corner(1, 0, 0), t.x),
+        lerp(corner(0, 1, 0), corner(1, 1, 0), t.x),
+        t.y,
+    );
+    let high = lerp(
+        lerp(corner(0, 0, 1), corner(1, 0, 1), t.x),
+        lerp(corner(0, 1, 1), corner(1, 1, 1), t.x),
+        t.y,
+    );
+    lerp(low, high, t.z)
+}
+
+fn cloud_density(direction: Vec3) -> f32 {
+    let mut sum = 0.0;
+    let mut weight = 0.0;
+    let mut amplitude = 1.0;
+    let mut frequency = CLOUD_FREQUENCY;
+    for _ in 0..CLOUD_OCTAVES {
+        sum += cloud_noise(direction * frequency) * amplitude;
+        weight += amplitude;
+        amplitude *= 0.5;
+        frequency *= 2.0;
+    }
+    sum / weight
+}
+
+fn cloud_shape(direction: Vec3) -> (f32, f32) {
+    let lift = smoothstep(0.0, CLOUD_LIFT, direction.y);
+    if lift == 0.0 {
+        return (0.0, 0.0);
+    }
+    let density = cloud_density(direction);
+    let cover = smoothstep(
+        CLOUD_COVERAGE - CLOUD_EDGE,
+        CLOUD_COVERAGE + CLOUD_EDGE,
+        density,
+    ) * lift;
+    (density, cover)
+}
+
+pub fn cloud_cover(direction: Vec3) -> f32 {
+    cloud_shape(direction).1
+}
+
+fn cloud_body(density: f32, towards: f32) -> [f32; 3] {
+    let thickness = smoothstep(
+        CLOUD_COVERAGE - CLOUD_EDGE,
+        CLOUD_COVERAGE + 2.0 * CLOUD_EDGE,
+        density,
+    );
+    let scatter = towards.powf(CLOUD_SCATTER_POWER) * CLOUD_SCATTER_GAIN;
+    let body = blend(CLOUD_RIM, CLOUD_CORE, thickness);
+    [
+        body[0] + scatter,
+        body[1] + scatter * SUN_TINT[1],
+        body[2] + scatter * SUN_TINT[2],
+    ]
+}
+
+pub fn sky_rgb(direction: Vec3) -> [f32; 3] {
+    let clear = clear_sky(direction);
+    let (density, cover) = cloud_shape(direction);
+    if cover == 0.0 {
+        return clear;
+    }
+    blend(clear, cloud_body(density, sun_towards(direction)), cover)
 }
 
 fn face_direction(face: u32, x: u32, y: u32) -> Vec3 {
@@ -195,9 +290,9 @@ mod tests {
 
     #[test]
     fn the_sky_deepens_away_from_the_haze() {
-        let horizon = sky_rgb(Vec3::X);
-        let middle = sky_rgb(Vec3::new(0.0, 0.7, 0.7));
-        let zenith = sky_rgb(Vec3::Y);
+        let horizon = clear_sky(Vec3::X);
+        let middle = clear_sky(Vec3::new(0.0, 0.7, 0.7));
+        let zenith = clear_sky(Vec3::Y);
         assert!(
             luma(zenith) < luma(middle) && luma(middle) < luma(horizon),
             "a sky that stops getting darker reads as a flat sheet"
@@ -250,6 +345,77 @@ mod tests {
             sky_rgb(under),
             haze(),
             "the glow must stop dead at the horizon, or the ground glows from underneath"
+        );
+    }
+
+    fn upper_hemisphere() -> Vec<Vec3> {
+        let mut directions = Vec::new();
+        for ring in 0..24 {
+            let up = (ring as f32 + 0.5) / 24.0;
+            let radius = (1.0 - up * up).max(0.0).sqrt();
+            for step in 0..48 {
+                let angle = step as f32 * std::f32::consts::TAU / 48.0;
+                directions.push(Vec3::new(radius * angle.cos(), up, radius * angle.sin()));
+            }
+        }
+        directions
+    }
+
+    #[test]
+    fn the_clouds_stop_at_the_horizon() {
+        for step in 0..48 {
+            let angle = step as f32 * std::f32::consts::TAU / 48.0;
+            for elevation in [0.0, -0.2, -0.7] {
+                let direction = Vec3::new(angle.cos(), elevation, angle.sin());
+                assert_eq!(
+                    cloud_cover(direction),
+                    0.0,
+                    "a cloud at {direction} hangs over the haze the terrain fades into"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_clouds_cover_part_of_the_sky() {
+        let sky = upper_hemisphere();
+        let mean = sky.iter().map(|d| cloud_cover(*d)).sum::<f32>() / sky.len() as f32;
+        assert!(
+            (0.08..=0.7).contains(&mean),
+            "cloud cover of {mean} is either an empty sky or a ceiling"
+        );
+    }
+
+    #[test]
+    fn a_thick_cloud_outshines_the_sky_behind_it() {
+        let thickest = upper_hemisphere()
+            .into_iter()
+            .max_by(|a, b| cloud_cover(*a).total_cmp(&cloud_cover(*b)))
+            .expect("an upper hemisphere to search");
+        let cover = cloud_cover(thickest);
+        assert!(
+            cover > 0.9,
+            "the densest cloud only covers {cover}, so nothing reads as a cloud"
+        );
+        let with = luma(sky_rgb(thickest));
+        let without = luma(clear_sky(thickest));
+        assert!(
+            with > without + 0.05,
+            "a solid cloud at {thickest} only lifted the sky from {without} to {with}"
+        );
+    }
+
+    #[test]
+    fn the_clouds_glow_toward_the_sun() {
+        let away = cloud_body(0.9, 0.0);
+        let towards = cloud_body(0.9, 1.0);
+        assert!(
+            towards[0] > away[0] + 0.1,
+            "clouds near the sun must warm, not stay the same grey"
+        );
+        assert!(
+            towards[0] - towards[2] > away[0] - away[2],
+            "forward scattering has to pull a sunlit cloud toward the sun's warmth"
         );
     }
 }
