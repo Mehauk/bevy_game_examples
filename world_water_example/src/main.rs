@@ -12,7 +12,7 @@ use bevy::{
         GltfSceneExtras, GltfSceneName,
     },
     light::{EnvironmentMapLight, GlobalAmbientLight, NotShadowCaster},
-    mesh::{Indices, PrimitiveTopology},
+    mesh::{Indices, PrimitiveTopology, VertexAttributeValues},
     pbr::{ExtendedMaterial, MaterialExtension, MaterialPlugin, ScreenSpaceTransmission},
     prelude::*,
     render::render_resource::{
@@ -40,7 +40,8 @@ use world_water::{
     SweFieldUniform, SweSprayView, SweSpring, UnderwaterPostProcess, WaterBodies, WaterBody,
     WaterBodyId, WaterBodyKind, WaterBodyMaterial, WaterCoast, WaterDye, WaterKitPlugin,
     WaterMaterial, WaterParams, WaterPlugin, WaterQualityConfig, WaterQuery,
-    SurfaceWaveGrid, WaterSample, WaterSurface, WaterVtAtlas, WakeSet, WaveSpectrumWeights,
+    SurfaceWaveGrid, WaterSample, WaterSurface, WaterVtAtlas, WakeSet, WaveObstacle,
+    WaveSpectrumWeights,
     VtAtlasConfig, coast_swash_at, scalar_field_image, sea_surface_offset, shore_vert_damp,
     terrain_field_image, wake_height_at,
 };
@@ -721,10 +722,14 @@ impl Plugin for DemoPlugin {
             .insert_resource(DemoWaterQuery::default())
             .init_resource::<SkyIbIBake>()
             .init_resource::<DisplacementProbe>()
-            .add_systems(Startup, (spawn_terrain, spawn_body_surfaces))
+            .add_systems(
+                Startup,
+                (spawn_terrain, spawn_body_surfaces, spawn_rock_field),
+            )
             .add_systems(
                 Update,
                 (
+                    fit_rock_models,
                     rebuild_demo_water_query,
                     upload_fields,
                     sync_terrain_wetness,
@@ -1118,6 +1123,217 @@ fn spawn_body_surfaces(
             Mesh3d(meshes.add(mesh)),
             MeshMaterial3d(water.add(WaterMaterial::default())),
             NotShadowCaster,
+        ));
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RockSet {
+    Boulder,
+    Block,
+    Slab,
+    Face,
+    Chip,
+    Pebble,
+    Shard,
+}
+
+impl RockSet {
+    fn path(self) -> &'static str {
+        match self {
+            RockSet::Boulder => "environment/rocks/boulder_01/boulder_01_1k.gltf",
+            RockSet::Block => {
+                "environment/rocks/namaqualand_boulder_05/namaqualand_boulder_05_1k.gltf"
+            }
+            RockSet::Slab => {
+                "environment/rocks/namaqualand_boulders_01/namaqualand_boulders_01_1k.gltf"
+            }
+            RockSet::Face => "environment/rocks/rock_face_01/rock_face_01_1k.gltf",
+            RockSet::Chip => "environment/rocks/rock_07/rock_07_1k.gltf",
+            RockSet::Pebble => "environment/rocks/stone_01/stone_01_1k.gltf",
+            RockSet::Shard => "environment/rocks/moon_rock_05/moon_rock_05_1k.gltf",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            RockSet::Boulder => "boulder",
+            RockSet::Block => "block",
+            RockSet::Slab => "slab",
+            RockSet::Face => "face",
+            RockSet::Chip => "chip",
+            RockSet::Pebble => "pebble",
+            RockSet::Shard => "shard",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RockPlacement {
+    pub shape: RockSet,
+    pub at: Vec2,
+    pub height: f32,
+    pub yaw: f32,
+    pub sink: f32,
+}
+
+pub fn rock_placements() -> Vec<RockPlacement> {
+    [
+        (RockSet::Slab, 80.0, 0.0, 3.6, 0.6, 0.0),
+        (RockSet::Boulder, -203.0, 26.0, 4.2, 2.1, -0.2),
+        (RockSet::Face, -198.0, 38.0, 3.0, 5.0, -0.2),
+        (RockSet::Block, -207.0, 33.0, 3.4, 3.6, -0.2),
+        (RockSet::Block, -191.0, 20.0, 1.8, 1.2, 0.1),
+        (RockSet::Chip, -190.0, 31.0, 1.4, 4.4, 0.1),
+        (RockSet::Chip, -192.0, 12.0, 0.6, 0.9, 0.0),
+        (RockSet::Pebble, -192.7, 12.6, 0.45, 2.4, 0.0),
+        (RockSet::Shard, -191.4, 12.5, 0.4, 5.2, 0.0),
+        (RockSet::Pebble, -192.3, 11.3, 0.5, 3.9, 0.0),
+        (RockSet::Shard, -191.2, 11.6, 0.35, 1.7, 0.0),
+    ]
+    .into_iter()
+    .map(|(shape, x, z, height, yaw, sink)| RockPlacement {
+        shape,
+        at: vec2(x, z),
+        height,
+        yaw,
+        sink,
+    })
+    .collect()
+}
+
+#[derive(Component)]
+pub struct Rock {
+    pub shape: RockSet,
+    pub height: f32,
+    pub base: f32,
+}
+
+#[derive(Component)]
+struct RockFitted;
+
+fn spawn_rock_field(
+    mut commands: Commands,
+    asset_server: Res<AssetServer>,
+    staircase: Res<Staircase>,
+) {
+    for placement in rock_placements() {
+        let scene =
+            asset_server.load(GltfAssetLabel::Scene(0).from_asset(placement.shape.path()));
+        let base = staircase.ground_height(placement.at.x, placement.at.y) + placement.sink;
+        commands.spawn((
+            Name::new(format!("Rock {}", placement.shape.label())),
+            Rock {
+                shape: placement.shape,
+                height: placement.height,
+                base,
+            },
+            WorldAssetRoot(scene),
+            Visibility::Hidden,
+            Transform::from_rotation(Quat::from_rotation_y(placement.yaw))
+                .with_translation(Vec3::new(placement.at.x, base, placement.at.y)),
+        ));
+    }
+}
+
+fn position_bounds(positions: &[[f32; 3]]) -> Option<(Vec3, Vec3)> {
+    let (mut min, mut max) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+    for point in positions {
+        let at = Vec3::new(point[0], point[1], point[2]);
+        min = min.min(at);
+        max = max.max(at);
+    }
+    (min.x <= max.x).then_some((min, max))
+}
+
+fn scene_bounds(
+    root: &[Entity],
+    children: &Query<&Children>,
+    transforms: &Query<&Transform, Without<Rock>>,
+    models: &Query<&Mesh3d>,
+    meshes: &Assets<Mesh>,
+) -> Option<(Vec3, Vec3)> {
+    let mut stack: Vec<(Entity, Mat4)> = root.iter().map(|entity| (*entity, Mat4::IDENTITY)).collect();
+    let mut min = Vec3::splat(f32::MAX);
+    let mut max = Vec3::splat(f32::MIN);
+    let mut found = false;
+    while let Some((entity, parent)) = stack.pop() {
+        let Ok(transform) = transforms.get(entity) else {
+            continue;
+        };
+        let to_root = parent * transform.to_matrix();
+        if let Ok(mesh3d) = models.get(entity) {
+            if let Some(bounds) = meshes
+                .get(&mesh3d.0)
+                .and_then(|mesh| mesh.attribute(Mesh::ATTRIBUTE_POSITION))
+                .and_then(|positions| match positions {
+                    VertexAttributeValues::Float32x3(values) => Some(position_bounds(values)),
+                    _ => None,
+                })
+                .flatten()
+            {
+                for index in 0..8 {
+                    let pick = vec3(
+                        f32::from(index & 1 == 1),
+                        f32::from(index & 2 == 2),
+                        f32::from(index & 4 == 4),
+                    );
+                    let corner = bounds.0 * (Vec3::ONE - pick) + bounds.1 * pick;
+                    let at = to_root.transform_point3(corner);
+                    min = min.min(at);
+                    max = max.max(at);
+                    found = true;
+                }
+            }
+        }
+        if let Ok(kids) = children.get(entity) {
+            stack.extend(kids.iter().map(|kid| (kid, to_root)));
+        }
+    }
+    found.then_some((min, max))
+}
+
+fn fit_rock_models(
+    mut commands: Commands,
+    rocks: Query<(Entity, &Rock, &Children), Without<RockFitted>>,
+    children: Query<&Children>,
+    transforms: Query<&Transform, Without<Rock>>,
+    models: Query<&Mesh3d>,
+    meshes: Res<Assets<Mesh>>,
+    mut roots: Query<&mut Transform, With<Rock>>,
+) {
+    for (entity, rock, kids) in &rocks {
+        let Some((min, max)) = scene_bounds(kids, &children, &transforms, &models, &meshes) else {
+            continue;
+        };
+        let natural = max.y - min.y;
+        if natural <= 0.0 {
+            continue;
+        }
+        let scale = rock.height / natural;
+        let radius = [
+            vec2(min.x, min.z),
+            vec2(min.x, max.z),
+            vec2(max.x, min.z),
+            vec2(max.x, max.z),
+        ]
+        .into_iter()
+        .map(|corner| corner.length())
+        .fold(0.0f32, f32::max)
+            * scale;
+        let Ok(mut transform) = roots.get_mut(entity) else {
+            continue;
+        };
+        transform.scale = Vec3::splat(scale);
+        transform.translation = vec3(
+            transform.translation.x - (min.x + max.x) * 0.5 * scale,
+            rock.base - min.y * scale,
+            transform.translation.z - (min.z + max.z) * 0.5 * scale,
+        );
+        commands.entity(entity).insert((
+            RockFitted,
+            WaveObstacle { radius },
+            Visibility::Visible,
         ));
     }
 }
