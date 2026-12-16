@@ -34,7 +34,15 @@ const CLOUD_CORE: [f32; 3] = [0.60, 0.65, 0.72];
 const CLOUD_RIM: [f32; 3] = [0.90, 0.91, 0.93];
 const CLOUD_SCATTER_POWER: f32 = 5.0;
 const CLOUD_SCATTER_GAIN: f32 = 0.25;
+const CLOUD_WARP_CELLS: f32 = 1.6;
+const CLOUD_WARP_REACH: f32 = 0.6;
 const LATTICE_ORIGIN: i32 = 512;
+
+const WARP_PROBES: [Vec3; 3] = [
+    Vec3::new(17.0, 3.0, 29.0),
+    Vec3::new(41.0, 23.0, 7.0),
+    Vec3::new(13.0, 37.0, 19.0),
+];
 
 fn haze() -> [f32; 3] {
     let s = HORIZON_COLOR.to_srgba();
@@ -57,13 +65,17 @@ pub fn sun_towards(direction: Vec3) -> f32 {
     direction.normalize().dot(sunward()).max(0.0)
 }
 
-pub fn clear_sky(direction: Vec3) -> [f32; 3] {
-    let lift = smoothstep(0.0, HAZE_BAND, direction.y).powf(GRADIENT_CURVE);
-    let base = blend(haze(), ZENITH, lift);
+fn sun_bloom(direction: Vec3) -> f32 {
     let towards = sun_towards(direction);
     let glow = towards.powf(SUN_GLOW_POWER) * SUN_GLOW_GAIN;
     let disc = towards.powf(SUN_DISC_POWER) * SUN_DISC_GAIN;
-    let bloom = (glow + disc) * smoothstep(0.0, SUN_LIFT, direction.y);
+    (glow + disc) * smoothstep(0.0, SUN_LIFT, direction.y)
+}
+
+pub fn clear_sky(direction: Vec3) -> [f32; 3] {
+    let lift = smoothstep(0.0, HAZE_BAND, direction.y).powf(GRADIENT_CURVE);
+    let base = blend(haze(), ZENITH, lift);
+    let bloom = sun_bloom(direction);
     [
         base[0] + bloom * SUN_TINT[0],
         base[1] + bloom * SUN_TINT[1],
@@ -94,13 +106,32 @@ fn cloud_noise(sample: Vec3) -> f32 {
     lerp(low, high, t.z)
 }
 
+fn cloud_warp(direction: Vec3) -> Vec3 {
+    let probe = direction * CLOUD_WARP_CELLS;
+    Vec3::new(
+        cloud_noise(probe + WARP_PROBES[0]),
+        cloud_noise(probe + WARP_PROBES[1]),
+        cloud_noise(probe + WARP_PROBES[2]),
+    ) * CLOUD_WARP_REACH
+}
+
+fn octave_offset(octave: usize) -> Vec3 {
+    let probe = UVec3::new(11, 23, 47);
+    Vec3::new(
+        noise_texel_value(CLOUD_SEED, octave, 1, probe),
+        noise_texel_value(CLOUD_SEED, octave, 2, probe),
+        noise_texel_value(CLOUD_SEED, octave, 3, probe),
+    ) * 0.5
+}
+
 fn cloud_density(direction: Vec3) -> f32 {
+    let shape = direction * CLOUD_FREQUENCY + cloud_warp(direction);
     let mut sum = 0.0;
     let mut weight = 0.0;
     let mut amplitude = 1.0;
-    let mut frequency = CLOUD_FREQUENCY;
-    for _ in 0..CLOUD_OCTAVES {
-        sum += cloud_noise(direction * frequency) * amplitude;
+    let mut frequency = 1.0;
+    for octave in 0..CLOUD_OCTAVES {
+        sum += cloud_noise(shape * frequency + octave_offset(octave)) * amplitude;
         weight += amplitude;
         amplitude *= 0.5;
         frequency *= 2.0;
@@ -147,7 +178,13 @@ pub fn sky_rgb(direction: Vec3) -> [f32; 3] {
     if cover == 0.0 {
         return clear;
     }
-    blend(clear, cloud_body(density, sun_towards(direction)), cover)
+    let through = sun_bloom(direction) * cover;
+    let body = blend(clear, cloud_body(density, sun_towards(direction)), cover);
+    [
+        body[0] + through * SUN_TINT[0],
+        body[1] + through * SUN_TINT[1],
+        body[2] + through * SUN_TINT[2],
+    ]
 }
 
 fn face_direction(face: u32, x: u32, y: u32) -> Vec3 {
@@ -402,6 +439,27 @@ mod tests {
         assert!(
             with > without + 0.05,
             "a solid cloud at {thickest} only lifted the sky from {without} to {with}"
+        );
+    }
+
+    #[test]
+    fn the_cloud_warp_bends_the_field_without_tearing_it() {
+        let mut total = 0.0f32;
+        let mut longest = 0.0f32;
+        let samples = upper_hemisphere();
+        for direction in &samples {
+            let reach = cloud_warp(*direction).length();
+            total += reach;
+            longest = longest.max(reach);
+        }
+        let mean = total / samples.len() as f32;
+        assert!(
+            mean > 0.15,
+            "a mean warp of {mean} leaves the clouds tied to the noise lattice axes, which streaks them"
+        );
+        assert!(
+            longest <= CLOUD_WARP_REACH * 3.0f32.sqrt() + 1e-3,
+            "a warp of {longest} can drag a sample past its own lattice cell and tear the field"
         );
     }
 
