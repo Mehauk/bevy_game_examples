@@ -1727,7 +1727,7 @@ fn probe_water_displacement(
     }
 
     let texel = grid.texel();
-    if texel > 0.0 {
+    if texel > 0.0 && grid.impulse_is_live() {
         let origin = grid.bounds_min();
         let size = grid.size.max(1);
         for (index, value) in grid.impulse().iter().enumerate() {
