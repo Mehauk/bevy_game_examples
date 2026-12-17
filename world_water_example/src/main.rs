@@ -31,7 +31,7 @@ use bevy_splines::{
 };
 use world_water::boat::{Boat, BoatPlugin, HULL_LENGTH};
 use world_water::bodies::bake::{
-    BakedWaterField, LakeBasinShape, RiverSpline, WaterBakeSpec, bake_water_field,
+    BakedWaterField, ChannelObstacle, LakeBasinShape, RiverSpline, WaterBakeSpec, bake_water_field,
 };
 use world_water::buoyancy::{BuoyancySystems, BuoyancyWaterSamples, Buoyant};
 use world_water::ripples::{RippleField, RippleSystems};
@@ -274,6 +274,45 @@ fn river_profile() -> CorridorProfile {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct RiverBar {
+    pub u: f32,
+    pub lateral: f32,
+    pub radius: f32,
+    pub crest: f32,
+}
+
+impl RiverBar {
+    pub fn center(&self, route: &SampledSpline) -> Vec2 {
+        let along = route.total_length() * self.u;
+        let tangent = route.tangent_at_distance(along).xz();
+        route.position_at_distance(along).xz() + tangent.perp() * self.lateral
+    }
+}
+
+pub fn river_bars() -> Vec<RiverBar> {
+    [
+        RiverBar { u: 0.14, lateral: 1.6, radius: 2.2, crest: 1.1 },
+        RiverBar { u: 0.30, lateral: -1.4, radius: 2.4, crest: 0.8 },
+        RiverBar { u: 0.47, lateral: 2.2, radius: 2.0, crest: 1.3 },
+        RiverBar { u: 0.60, lateral: 0.0, radius: 2.6, crest: 1.5 },
+        RiverBar { u: 0.78, lateral: -1.5, radius: 2.0, crest: 1.0 },
+        RiverBar { u: 0.90, lateral: 1.8, radius: 2.2, crest: 1.2 },
+    ]
+    .to_vec()
+}
+
+fn river_obstacles(route: &SampledSpline) -> Vec<ChannelObstacle> {
+    river_bars()
+        .into_iter()
+        .map(|bar| ChannelObstacle::Sandbar {
+            center: bar.center(route),
+            radius: bar.radius,
+            crest: bar.crest,
+        })
+        .collect()
+}
+
 pub fn demo_bodies() -> WaterBodies {
     let mut bodies = WaterBodies::default();
 
@@ -340,6 +379,7 @@ pub fn river_speed() -> SplineChannel<f32> {
 }
 
 fn bake_shapes() -> (Vec<RiverSpline>, Vec<LakeBasinShape>) {
+    let route = river_route();
     let river = RiverSpline::new(
         WaterBodyId(4),
         river_spec(),
@@ -347,7 +387,8 @@ fn bake_shapes() -> (Vec<RiverSpline>, Vec<LakeBasinShape>) {
         river_speed(),
         RIVER_HEAD,
         RIVER_MOUTH,
-    );
+    )
+    .with_obstacles(river_obstacles(&route));
     let lakes: Vec<LakeBasinShape> = [
         (WaterBodyId(1), LAKE_CROWN, LAKE_CROWN_LEVEL),
         (WaterBodyId(2), LAKE_TERRACE, LAKE_TERRACE_LEVEL),
