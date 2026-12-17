@@ -1362,8 +1362,8 @@ fn register_scene_types(app: &mut App) {
 }
 
 fn asset_root() -> String {
-    let beside_manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets");
-    let base = bevy_shader_kit::root_base("assets").unwrap_or(beside_manifest);
+    let beside_manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../example_assets");
+    let base = bevy_shader_kit::root_base("example_assets").unwrap_or(beside_manifest);
     let absolute = std::path::absolute(&base).unwrap_or(base);
     absolute.display().to_string().replace('\\', "/")
 }
