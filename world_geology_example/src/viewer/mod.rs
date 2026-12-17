@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_2;
+use std::time::Duration;
 
 use bevy::camera_controller::free_camera::{FreeCamera, FreeCameraPlugin, FreeCameraState};
 use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
@@ -9,6 +10,8 @@ use bevy::pbr::wireframe::{WireframeConfig, WireframePlugin};
 use bevy::pbr::{DistanceFog, FogFalloff};
 use bevy::prelude::*;
 use bevy::shader::Shader;
+use bevy::window::PresentMode;
+use bevy::winit::{UpdateMode, WinitSettings};
 use bevy_shader_kit::shader_override::install_shader_override;
 
 use crate::marching_cubes::{
@@ -38,6 +41,12 @@ struct DebugModes {
 #[derive(Resource, Default)]
 pub struct DensityHotReload {
     pub message: String,
+}
+
+#[derive(Resource, Default)]
+struct RenderPace {
+    idle_for: f32,
+    uncapped: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -80,6 +89,10 @@ const MAX_SPEED: f32 = 400.0;
 const RUN_RATIO: f32 = 4.0;
 const SPEED_STEP: f32 = 1.25;
 const LOOK_RADIANS_PER_SECOND: f32 = 1.2;
+const IDLE_BEFORE_REACTIVE: f32 = 2.0;
+const IDLE_WAKE: Duration = Duration::from_millis(500);
+const IDLE_WAKE_BLURRED: Duration = Duration::from_secs(1);
+const ACTIVE_WAKE: Duration = Duration::from_micros(16_667);
 const EYE_HEIGHT: f32 = 3.0;
 const GROUND_REACH: f32 = 64.0;
 const PUSHED_TAG_BASE: u32 = 1024;
@@ -130,6 +143,8 @@ impl Plugin for ViewerPlugin {
             .init_resource::<DebugModes>()
             .init_resource::<DensityHotReload>()
             .init_resource::<GroundProbe>()
+            .init_resource::<RenderPace>()
+            .init_resource::<WinitSettings>()
             .add_systems(Startup, spawn_hud)
             .add_systems(
                 Update,
@@ -143,8 +158,16 @@ impl Plugin for ViewerPlugin {
                 )
                     .chain(),
             )
-            .add_systems(Update, (toggle_debug_modes, reload_density_shaders, draw_block_bounds))
-            .add_systems(Update, update_hud);
+            .add_systems(
+                Update,
+                (
+                    toggle_debug_modes,
+                    toggle_uncapped,
+                    reload_density_shaders,
+                    draw_block_bounds,
+                ),
+            )
+            .add_systems(Update, (update_hud, gate_rendering));
     }
 }
 
@@ -165,6 +188,61 @@ fn adjust_speed(
         camera.walk_speed = (camera.walk_speed * factor).clamp(MIN_SPEED, MAX_SPEED);
         camera.run_speed = camera.walk_speed * RUN_RATIO;
     }
+}
+
+fn gate_rendering(
+    time: Res<Time>,
+    keys: Res<ButtonInput<KeyCode>>,
+    streamer: Option<Res<VoxelStreamer>>,
+    mut settings: ResMut<WinitSettings>,
+    mut pace: ResMut<RenderPace>,
+) {
+    let streaming = match &streamer {
+        Some(streamer) => streamer
+            .desired
+            .iter()
+            .any(|key| !streamer.pool.is_finished(*key)),
+        _ => true,
+    };
+    if streaming || keys.get_pressed().len() > 0 {
+        pace.idle_for = 0.0;
+    } else {
+        pace.idle_for += time.delta_secs();
+    }
+    let idle = pace.idle_for >= IDLE_BEFORE_REACTIVE;
+    settings.focused_mode = if idle {
+        UpdateMode::reactive(IDLE_WAKE)
+    } else {
+        UpdateMode::Continuous
+    };
+    settings.unfocused_mode = if idle {
+        UpdateMode::reactive_low_power(IDLE_WAKE_BLURRED)
+    } else {
+        UpdateMode::reactive_low_power(ACTIVE_WAKE)
+    };
+}
+
+fn toggle_uncapped(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut windows: Query<&mut Window>,
+    mut pace: ResMut<RenderPace>,
+) {
+    if !keys.just_pressed(KeyCode::F8) {
+        return;
+    }
+    pace.uncapped = !pace.uncapped;
+    let mode = if pace.uncapped {
+        PresentMode::Immediate
+    } else {
+        PresentMode::Fifo
+    };
+    for mut window in &mut windows {
+        window.present_mode = mode;
+    }
+    info!(
+        "present mode {}",
+        if pace.uncapped { "immediate" } else { "fifo" }
+    );
 }
 
 fn teleport(
@@ -448,6 +526,7 @@ fn update_hud(
     occlusion: Res<VoxelOcclusionView>,
     reload: Res<DensityHotReload>,
     probe: Res<GroundProbe>,
+    pace: Res<RenderPace>,
     mut text: Single<&mut Text, With<HudText>>,
 ) {
     let (entity, camera) = *camera;
@@ -456,7 +535,8 @@ fn update_hud(
         .and_then(|d| d.smoothed())
         .unwrap_or(0.0);
     let rendered = format!(
-        "fps {fps:.0}   speed {:.0} m/s\naltitude {:.0} m\nvoxel pool {} occupied   {} free   empty {} (hits {})\ndrawn {}   skipped {}   evictions {}",
+        "fps {fps:.0}{}   speed {:.0} m/s\naltitude {:.0} m\nvoxel pool {} occupied   {} free   empty {} (hits {})\ndrawn {}   skipped {}   evictions {}",
+        pace_note(&pace),
         camera.walk_speed,
         viewer.position.y,
         telemetry.occupied,
@@ -484,6 +564,15 @@ fn update_hud(
     };
     if text.as_str() != rendered {
         **text = Text::from(rendered);
+    }
+}
+
+fn pace_note(pace: &RenderPace) -> &'static str {
+    match (pace.uncapped, pace.idle_for >= IDLE_BEFORE_REACTIVE) {
+        (true, true) => " uncapped idle",
+        (true, false) => " uncapped",
+        (false, true) => " idle",
+        (false, false) => "",
     }
 }
 
@@ -778,5 +867,76 @@ mod tests {
             inner >= HAZE_END_METRES,
             "a dither starting at {inner} m punches holes in terrain still short of opaque haze"
         );
+    }
+
+    #[test]
+    fn an_idle_viewer_stops_redrawing_itself() {
+        let mut app = App::new();
+        app.init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<VoxelStreamer>()
+            .init_resource::<RenderPace>()
+            .init_resource::<WinitSettings>()
+            .init_resource::<Time>()
+            .add_systems(Update, gate_rendering);
+        app.update();
+        assert_eq!(
+            app.world().resource::<WinitSettings>().focused_mode,
+            UpdateMode::Continuous,
+            "a viewer that has just started must keep drawing"
+        );
+        for _ in 0..6 {
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(Duration::from_millis(500));
+            app.update();
+        }
+        assert_eq!(
+            app.world().resource::<WinitSettings>().focused_mode,
+            UpdateMode::reactive(IDLE_WAKE),
+            "an idle viewer must stop burning the gpu on identical frames"
+        );
+        assert_eq!(
+            app.world().resource::<WinitSettings>().unfocused_mode,
+            UpdateMode::reactive_low_power(IDLE_WAKE_BLURRED),
+            "an idle viewer behind another window must draw even less often"
+        );
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyW);
+        app.update();
+        assert_eq!(
+            app.world().resource::<WinitSettings>().focused_mode,
+            UpdateMode::Continuous,
+            "the first key has to wake the viewer on the same frame"
+        );
+        assert_eq!(
+            app.world().resource::<WinitSettings>().unfocused_mode,
+            UpdateMode::reactive_low_power(ACTIVE_WAKE),
+            "a moving viewer must not throttle the window it is hidden behind"
+        );
+    }
+
+    #[test]
+    fn f8_lets_the_viewer_measure_gpu_cost_without_vsync() {
+        let mut app = App::new();
+        app.init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<RenderPace>()
+            .add_systems(Update, toggle_uncapped);
+        let window = app.world_mut().spawn(Window::default()).id();
+        app.update();
+        assert_eq!(
+            app.world().get::<Window>(window).unwrap().present_mode,
+            PresentMode::Fifo
+        );
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::F8);
+        app.update();
+        assert_eq!(
+            app.world().get::<Window>(window).unwrap().present_mode,
+            PresentMode::Immediate,
+            "a vsync-locked frame time hides every gpu saving"
+        );
+        assert!(app.world().resource::<RenderPace>().uncapped);
     }
 }
