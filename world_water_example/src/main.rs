@@ -31,19 +31,17 @@ use bevy_splines::{
 };
 use world_water::boat::{Boat, BoatPlugin, HULL_LENGTH};
 use world_water::bodies::bake::{
-    BakedWaterField, ChannelObstacle, LakeBasinShape, RiverFlowBake, RiverSpline, WaterBakeSpec,
-    bake_water_field,
+    BakedWaterField, LakeBasinShape, RiverSpline, WaterBakeSpec, bake_water_field,
 };
 use world_water::buoyancy::{BuoyancySystems, BuoyancyWaterSamples, Buoyant};
 use world_water::ripples::{RippleField, RippleSystems};
 use world_water::{ObstacleBody, ObstacleField, ObstacleVolume, build_obstacle_atlas};
 use world_water::{
-    FftBakeReceiver, FftSwellField, OceanExclusionZone, SeaBed, SeaState, SeaViewer, SweField,
-    SweFieldUniform, SweSprayView, SweSpring, UnderwaterPostProcess, WaterBodies, WaterBody,
-    WaterBodyId, WaterBodyKind, WaterBodyMaterial, WaterCoast, WaterDye, WaterKitPlugin,
-    WaterMaterial, WaterParams, WaterPlugin, WaterQualityConfig, WaterQuery,
-    SurfaceWaveGrid, WaterSample, WaterSurface, WaterVtAtlas, WakeSet, WaveObstacle,
-    WaveSpectrumWeights,
+    FftBakeReceiver, FftSwellField, OceanExclusionZone, SeaBed, SeaState, SeaViewer,
+    UnderwaterPostProcess, WaterBodies, WaterBody, WaterBodyId, WaterBodyKind, WaterBodyMaterial,
+    WaterCoast, WaterDye, WaterKitPlugin, WaterMaterial, WaterParams, WaterPlugin,
+    WaterQualityConfig, WaterQuery, SurfaceWaveGrid, WaterSample, WaterSurface, WaterVtAtlas,
+    WakeSet, WaveObstacle, WaveSpectrumWeights,
     VtAtlasConfig, coast_swash_at, scalar_field_image, sea_surface_offset, shore_vert_damp,
     terrain_field_image, wake_height_at,
 };
@@ -55,10 +53,8 @@ pub const TERRAIN_CELLS: u32 = 385;
 pub const SEA_LEVEL: f32 = 0.0;
 pub const RIVER_HEAD: f32 = 4.5;
 pub const RIVER_MOUTH: f32 = 2.0;
-pub const RIVER_DEPTH: f32 = 2.0;
 pub const RIVER_SPEED: f32 = 1.0;
-pub const RIVER_TEXEL: f32 = 1.0;
-pub const RIVER_BAKE_STEPS: usize = 900;
+pub const RIVER_REFERENCE_WIDTH: f32 = 9.0;
 
 const TERRAIN_STEP: f32 = 2.0 * WORLD_HALF / (TERRAIN_CELLS - 1) as f32;
 
@@ -278,45 +274,6 @@ fn river_profile() -> CorridorProfile {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct RiverBar {
-    pub u: f32,
-    pub lateral: f32,
-    pub radius: f32,
-    pub crest: f32,
-}
-
-impl RiverBar {
-    pub fn center(&self, route: &SampledSpline) -> Vec2 {
-        let along = route.total_length() * self.u;
-        let tangent = route.tangent_at_distance(along).xz();
-        route.position_at_distance(along).xz() + tangent.perp() * self.lateral
-    }
-}
-
-pub fn river_bars() -> Vec<RiverBar> {
-    [
-        RiverBar { u: 0.14, lateral: 1.6, radius: 2.2, crest: 1.1 },
-        RiverBar { u: 0.30, lateral: -1.4, radius: 2.4, crest: 0.8 },
-        RiverBar { u: 0.47, lateral: 2.2, radius: 2.0, crest: 1.3 },
-        RiverBar { u: 0.60, lateral: 0.0, radius: 2.6, crest: 1.5 },
-        RiverBar { u: 0.78, lateral: -1.5, radius: 2.0, crest: 1.0 },
-        RiverBar { u: 0.90, lateral: 1.8, radius: 2.2, crest: 1.2 },
-    ]
-    .to_vec()
-}
-
-fn river_obstacles(route: &SampledSpline) -> Vec<ChannelObstacle> {
-    river_bars()
-        .into_iter()
-        .map(|bar| ChannelObstacle::Sandbar {
-            center: bar.center(route),
-            radius: bar.radius,
-            crest: bar.crest,
-        })
-        .collect()
-}
-
 pub fn demo_bodies() -> WaterBodies {
     let mut bodies = WaterBodies::default();
 
@@ -373,17 +330,24 @@ fn lake_polygon(bounds: (Vec2, Vec2)) -> Vec<Vec2> {
     ]
 }
 
+pub fn river_speed() -> SplineChannel<f32> {
+    SplineChannel::new(
+        river_width()
+            .keys()
+            .iter()
+            .map(|key| (key.u, RIVER_SPEED * RIVER_REFERENCE_WIDTH / key.value)),
+    )
+}
+
 fn bake_shapes() -> (Vec<RiverSpline>, Vec<LakeBasinShape>) {
-    let route = river_route();
     let river = RiverSpline::new(
         WaterBodyId(4),
         river_spec(),
         river_width(),
-        SplineChannel::constant(RIVER_SPEED),
+        river_speed(),
         RIVER_HEAD,
         RIVER_MOUTH,
-    )
-    .with_obstacles(river_obstacles(&route));
+    );
     let lakes: Vec<LakeBasinShape> = [
         (WaterBodyId(1), LAKE_CROWN, LAKE_CROWN_LEVEL),
         (WaterBodyId(2), LAKE_TERRACE, LAKE_TERRACE_LEVEL),
@@ -483,7 +447,6 @@ impl DemoField {
             WaterBakeSpec::new(bounds_min, bounds_min + size, FIELD_CELLS),
             &rivers,
             &lakes,
-            &RiverFlowBake::solved(RIVER_TEXEL, RIVER_BAKE_STEPS, RIVER_DEPTH),
         );
         let ocean = bodies
             .iter()
@@ -947,17 +910,11 @@ pub struct TerrainWetExt {
     #[texture(115, sample_type = "float", filterable = false)]
     pub terrain_height: Handle<Image>,
     #[uniform(117)]
-    pub flood_field: WorldField,
+    pub ocean_field: WorldField,
     #[texture(116, sample_type = "float", filterable = false)]
-    pub flood_depth: Handle<Image>,
+    pub ocean_depth: Handle<Image>,
     #[uniform(121)]
     pub wet: TerrainWetParams,
-    #[texture(125, sample_type = "float", filterable = false)]
-    pub swe_depth: Handle<Image>,
-    #[texture(126, sample_type = "float", filterable = false)]
-    pub swe_foam: Handle<Image>,
-    #[uniform(127)]
-    pub swe_field: SweFieldUniform,
     #[uniform(120)]
     pub coast_settings: WaterCoast,
 }
@@ -968,17 +925,14 @@ impl Default for TerrainWetExt {
             params: default(),
             terrain_field: default(),
             terrain_height: default(),
-            flood_field: default(),
-            flood_depth: default(),
+            ocean_field: default(),
+            ocean_depth: default(),
             wet: TerrainWetParams {
                 water_height: f32::MIN,
                 wetness_height: f32::MIN,
                 time: 0.0,
                 pad: 0.0,
             },
-            swe_depth: default(),
-            swe_foam: default(),
-            swe_field: default(),
             coast_settings: default(),
         }
     }
@@ -998,10 +952,7 @@ fn spawn_terrain(
     mut materials: ResMut<Assets<TerrainWetMaterial>>,
     staircase: Res<Staircase>,
     field: Res<DemoField>,
-    mut swe: ResMut<SweField>,
-    mut images: ResMut<Assets<Image>>,
 ) {
-    swe.ensure_textures(&mut images);
     let world = field.world_field();
     commands.spawn((
         Name::new("Staircase"),
@@ -1020,29 +971,16 @@ fn spawn_terrain(
             },
             extension: TerrainWetExt {
                 terrain_field: world,
-                flood_field: world,
-                swe_depth: swe.published_depth.clone(),
-                swe_foam: swe.published_foam.clone(),
-                swe_field: swe.field_uniform(),
+                ocean_field: world,
                 ..default()
             },
         })),
-    ));
-
-    commands.spawn((
-        Name::new("Crown Fall"),
-        SweSpring {
-            at: vec2(cells(-26), cells(18)),
-            radius: 3.0,
-            depth_per_second: 0.3,
-        },
     ));
 }
 
 fn sync_terrain_wetness(
     time: Res<Time>,
     sea: Res<SeaState>,
-    swe: Res<SweField>,
     handles: Query<&MeshMaterial3d<TerrainWetMaterial>>,
     mut materials: ResMut<Assets<TerrainWetMaterial>>,
 ) {
@@ -1058,7 +996,6 @@ fn sync_terrain_wetness(
         ..default()
     };
     let coast = sea.coast_uniform();
-    let field = swe.field_uniform();
     for handle in &handles {
         let Some(mut material) = materials.get_mut(&handle.0) else {
             continue;
@@ -1071,15 +1008,6 @@ fn sync_terrain_wetness(
         }
         if material.extension.wet != wet {
             material.extension.wet = wet;
-        }
-        if material.extension.swe_field != field {
-            material.extension.swe_field = field;
-        }
-        if material.extension.swe_depth != swe.published_depth {
-            material.extension.swe_depth = swe.published_depth.clone();
-        }
-        if material.extension.swe_foam != swe.published_foam {
-            material.extension.swe_foam = swe.published_foam.clone();
         }
     }
 }
@@ -1485,15 +1413,15 @@ fn upload_fields(
         &field.heights,
         &field.spill,
     ));
-    let flood = images.add(scalar_field_image(field.resolution, &field.depths));
+    let ocean_depth = images.add(scalar_field_image(field.resolution, &field.depths));
     for handle in surface.all() {
         let Some(mut material) = water.get_mut(handle) else {
             continue;
         };
         material.extension.terrain_field = world;
         material.extension.terrain_height = terrain.clone();
-        material.extension.flood_field = world;
-        material.extension.flood_depth = flood.clone();
+        material.extension.ocean_field = world;
+        material.extension.ocean_depth = ocean_depth.clone();
     }
     for handle in &shore {
         let Some(mut material) = terrain_materials.get_mut(&handle.0) else {
@@ -1501,8 +1429,8 @@ fn upload_fields(
         };
         material.extension.terrain_field = world;
         material.extension.terrain_height = terrain.clone();
-        material.extension.flood_field = world;
-        material.extension.flood_depth = flood.clone();
+        material.extension.ocean_field = world;
+        material.extension.ocean_depth = ocean_depth.clone();
     }
     *uploaded = true;
 }
@@ -2160,7 +2088,6 @@ fn spawn_view(
         }),
         DepthPrepass,
         ScreenSpaceTransmission::default(),
-        SweSprayView,
         DemoCamera,
         UnderwaterPostProcess::default(),
         FreeCamera {
@@ -2346,7 +2273,7 @@ mod tests {
             "the wet levels ride in the material bind group"
         );
         assert!(shader.contains("terrain_height_at(pbr_input.world_position.xz)"));
-        assert!(shader.contains("flood_depth_at(pbr_input.world_position.xz)"));
+        assert!(shader.contains("ocean_depth_at(pbr_input.world_position.xz)"));
         assert!(
             shader.contains("max(water_height, wetness_height)"),
             "the wet band rides the higher of the sea level and the soaked line"
@@ -2470,7 +2397,7 @@ mod tests {
         );
         assert!(
             fastest > slowest * 1.3,
-            "narrows and sandbars must give the current a shape: {speeds:?}"
+            "the authored speed channel must give the current a shape: {speeds:?}"
         );
         for reading in &readings {
             assert!(
