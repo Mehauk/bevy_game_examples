@@ -1622,6 +1622,7 @@ fn rebuild_demo_water_query(
     wakes: Option<Res<WakeField>>,
     bake: Option<Res<FftBakeReceiver>>,
     mut baked: Local<BakedSwell>,
+    mut cached_bed: Local<Option<Arc<Staircase>>>,
     mut shared: ResMut<DemoWaterQuery>,
 ) {
     baked.carry(&sea, bake.is_some());
@@ -1631,7 +1632,13 @@ fn rebuild_demo_water_query(
         Some(field) => &field.set,
         None => &blank,
     };
-    let bed = (*staircase).clone();
+    let cache: &mut Option<Arc<Staircase>> = &mut *cached_bed;
+    if cache.is_none() || staircase.is_changed() {
+        *cache = Some(Arc::new((*staircase).clone()));
+    }
+    let Some(bed) = cache.as_ref().map(Arc::clone) else {
+        return;
+    };
     shared.query = field.water_query(&sea, bed, &baked, wakes, time.elapsed_secs());
 }
 
