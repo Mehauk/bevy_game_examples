@@ -22,7 +22,8 @@ use bevy::{
     shader::ShaderRef,
 };
 use bevy_shader_kit::{
-    ShaderKitPlugin, SkyAtmosphere, SkyExt, SkyMaterial, WorldField, WorldGridSpec,
+    GpuBakeSdfRequest, ShaderKitPlugin, SdfBakeQueue, SkyAtmosphere, SkyExt, SkyMaterial,
+    WorldField, WorldGridSpec, uninit_sdf_image,
 };
 use bevy_splines::{
     CorridorProfile, CrossSection, ExtrudeConfig, SampledSpline, SplineChannel, SplineSpec,
@@ -35,6 +36,7 @@ use world_water::bodies::bake::{
 };
 use world_water::buoyancy::{BuoyancySystems, BuoyancyWaterSamples, Buoyant};
 use world_water::ripples::{RippleField, RippleSystems};
+use world_water::{ObstacleBody, ObstacleField, ObstacleVolume, build_obstacle_atlas};
 use world_water::{
     FftBakeReceiver, FftSwellField, OceanExclusionZone, SeaBed, SeaState, SeaViewer, SweField,
     SweFieldUniform, SweSprayView, SweSpring, UnderwaterPostProcess, WaterBodies, WaterBody,
@@ -730,6 +732,7 @@ impl Plugin for DemoPlugin {
                 Update,
                 (
                     fit_rock_models,
+                    bake_obstacle_field,
                     rebuild_demo_water_query,
                     upload_fields,
                     sync_terrain_wetness,
@@ -1175,29 +1178,31 @@ pub struct RockPlacement {
     pub height: f32,
     pub yaw: f32,
     pub sink: f32,
+    pub water: f32,
 }
 
 pub fn rock_placements() -> Vec<RockPlacement> {
     [
-        (RockSet::Slab, 80.0, 0.0, 3.6, 0.6, 0.0),
-        (RockSet::Boulder, -203.0, 26.0, 4.2, 2.1, -0.2),
-        (RockSet::Face, -198.0, 38.0, 3.0, 5.0, -0.2),
-        (RockSet::Block, -207.0, 33.0, 3.4, 3.6, -0.2),
-        (RockSet::Block, -191.0, 20.0, 1.8, 1.2, 0.1),
-        (RockSet::Chip, -190.0, 31.0, 1.4, 4.4, 0.1),
-        (RockSet::Chip, -192.0, 12.0, 0.6, 0.9, 0.0),
-        (RockSet::Pebble, -192.7, 12.6, 0.45, 2.4, 0.0),
-        (RockSet::Shard, -191.4, 12.5, 0.4, 5.2, 0.0),
-        (RockSet::Pebble, -192.3, 11.3, 0.5, 3.9, 0.0),
-        (RockSet::Shard, -191.2, 11.6, 0.35, 1.7, 0.0),
+        (RockSet::Slab, 80.0, 0.0, 3.6, 0.6, 0.0, LAKE_TERRACE_LEVEL),
+        (RockSet::Boulder, -203.0, 26.0, 4.2, 2.1, -0.2, SEA_LEVEL),
+        (RockSet::Face, -198.0, 38.0, 3.0, 5.0, -0.2, SEA_LEVEL),
+        (RockSet::Block, -207.0, 33.0, 3.4, 3.6, -0.2, SEA_LEVEL),
+        (RockSet::Block, -191.0, 20.0, 1.8, 1.2, 0.1, SEA_LEVEL),
+        (RockSet::Chip, -190.0, 31.0, 1.4, 4.4, 0.1, SEA_LEVEL),
+        (RockSet::Chip, -192.0, 12.0, 0.6, 0.9, 0.0, SEA_LEVEL),
+        (RockSet::Pebble, -192.7, 12.6, 0.45, 2.4, 0.0, SEA_LEVEL),
+        (RockSet::Shard, -191.4, 12.5, 0.4, 5.2, 0.0, SEA_LEVEL),
+        (RockSet::Pebble, -192.3, 11.3, 0.5, 3.9, 0.0, SEA_LEVEL),
+        (RockSet::Shard, -191.2, 11.6, 0.35, 1.7, 0.0, SEA_LEVEL),
     ]
     .into_iter()
-    .map(|(shape, x, z, height, yaw, sink)| RockPlacement {
+    .map(|(shape, x, z, height, yaw, sink, water)| RockPlacement {
         shape,
         at: vec2(x, z),
         height,
         yaw,
         sink,
+        water,
     })
     .collect()
 }
@@ -1207,6 +1212,7 @@ pub struct Rock {
     pub shape: RockSet,
     pub height: f32,
     pub base: f32,
+    pub water: f32,
 }
 
 #[derive(Component)]
@@ -1227,6 +1233,7 @@ fn spawn_rock_field(
                 shape: placement.shape,
                 height: placement.height,
                 base,
+                water: placement.water,
             },
             WorldAssetRoot(scene),
             Visibility::Hidden,
@@ -1336,6 +1343,125 @@ fn fit_rock_models(
             Visibility::Visible,
         ));
     }
+}
+
+fn scene_triangles(
+    root: Entity,
+    to_world: Mat4,
+    children: &Query<&Children>,
+    transforms: &Query<&Transform, Without<Rock>>,
+    models: &Query<&Mesh3d>,
+    meshes: &Assets<Mesh>,
+    vertices: &mut Vec<Vec3>,
+    indices: &mut Vec<u32>,
+) {
+    let mut stack: Vec<(Entity, Mat4)> = children
+        .get(root)
+        .map(|kids| kids.iter().map(|kid| (kid, to_world)).collect())
+        .unwrap_or_default();
+    while let Some((entity, parent)) = stack.pop() {
+        let Ok(transform) = transforms.get(entity) else {
+            continue;
+        };
+        let to_world = parent * transform.to_matrix();
+        if let Ok(mesh3d) = models.get(entity) {
+            if let Some(mesh) = meshes.get(&mesh3d.0) {
+                let points = mesh
+                    .attribute(Mesh::ATTRIBUTE_POSITION)
+                    .and_then(|positions| match positions {
+                        VertexAttributeValues::Float32x3(values) => Some(values),
+                        _ => None,
+                    });
+                if let (Some(points), Some(triangles)) = (points, mesh.indices()) {
+                    if !triangles.is_empty() {
+                        let base = vertices.len() as u32;
+                        vertices.extend(
+                            points
+                                .iter()
+                                .map(|p| to_world.transform_point3(Vec3::new(p[0], p[1], p[2]))),
+                        );
+                        indices.extend(triangles.iter().map(|index| base + index as u32));
+                    }
+                }
+            }
+        }
+        if let Ok(kids) = children.get(entity) {
+            stack.extend(kids.iter().map(|kid| (kid, to_world)));
+        }
+    }
+}
+
+fn bake_obstacle_field(
+    mut commands: Commands,
+    rocks: Query<(Entity, &Rock, &Transform, &Children), With<RockFitted>>,
+    children: Query<&Children>,
+    transforms: Query<&Transform, Without<Rock>>,
+    models: Query<&Mesh3d>,
+    meshes: Res<Assets<Mesh>>,
+    mut images: ResMut<Assets<Image>>,
+    mut bake_queue: ResMut<SdfBakeQueue>,
+    mut baked: Local<bool>,
+) {
+    if *baked || rocks.iter().count() < rock_placements().len() {
+        return;
+    }
+    let mut bodies: Vec<ObstacleBody> = Vec::new();
+    let mut centres: Vec<Vec3> = Vec::new();
+    for (entity, rock, transform, _) in rocks.iter() {
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        scene_triangles(
+            entity,
+            transform.to_matrix(),
+            &children,
+            &transforms,
+            &models,
+            &meshes,
+            &mut vertices,
+            &mut indices,
+        );
+        if vertices.is_empty() {
+            return;
+        }
+        let centre = vertices
+            .iter()
+            .fold(Vec3::ZERO, |acc, v| acc + *v)
+            / vertices.len() as f32;
+        centres.push(centre);
+        bodies.push(ObstacleBody {
+            water: rock.water,
+            vertices,
+            indices,
+        });
+    }
+    let atlas = build_obstacle_atlas(&bodies);
+    let triangles = atlas.indices.len() / 3;
+    let image = images.add(uninit_sdf_image(atlas.resolution));
+    bake_queue.push(GpuBakeSdfRequest {
+        image: image.clone(),
+        volume: atlas.bake_volume,
+        vertices: atlas.vertices,
+        indices: atlas.indices,
+    });
+    commands.insert_resource(ObstacleField {
+        sdf: image,
+        volumes: atlas
+            .volumes
+            .iter()
+            .copied()
+            .zip(centres)
+            .map(|(volume, centre)| ObstacleVolume { volume, centre })
+            .collect(),
+    });
+    info!(
+        "obstacle sdf atlas {}x{}x{} over {} rocks, {} triangles",
+        atlas.resolution.x,
+        atlas.resolution.y,
+        atlas.resolution.z,
+        bodies.len(),
+        triangles
+    );
+    *baked = true;
 }
 
 fn upload_fields(
@@ -1770,6 +1896,11 @@ fn drive_underwater_post(
         }
     }
     let Some(sample) = shared.query.sample(at) else {
+        trace!(
+            "no water surface under the camera at ({:.1}, {:.1})",
+            at.x,
+            at.y
+        );
         settings.enabled = 0;
         settings.eye_sub = 0.0;
         settings.wet_lens = next_wet_lens(settings.wet_lens, false, time.delta_secs());
@@ -1804,6 +1935,13 @@ fn drive_underwater_post(
         .unwrap_or(0.0);
     settings.enabled = u32::from(
         camera_at.y < sample.surface + near_half_height + settings.meniscus_thickness,
+    );
+    trace!(
+        "underwater enabled={} eye_sub={:.2} surface={:.2} cam_y={:.2}",
+        settings.enabled,
+        settings.eye_sub,
+        sample.surface,
+        camera_at.y
     );
 }
 
@@ -2029,7 +2167,7 @@ fn spawn_view(
             intensity: DEMO_SUN_ILLUMINANCE * SKY_IBL_PER_LUX,
             ..default()
         },
-        Transform::from_xyz(-390.0, 215.0, 390.0).looking_at(Vec3::new(20.0, 0.0, -20.0), Vec3::Y),
+        Transform::from_xyz(0.0, -5.0, 270.0).looking_at(Vec3::new(0.0, -30.0, 173.0), Vec3::Y),
     ));
 
     commands.spawn((
