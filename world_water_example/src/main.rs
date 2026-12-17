@@ -2167,7 +2167,7 @@ fn spawn_view(
             intensity: DEMO_SUN_ILLUMINANCE * SKY_IBL_PER_LUX,
             ..default()
         },
-        Transform::from_xyz(0.0, -5.0, 270.0).looking_at(Vec3::new(0.0, -30.0, 173.0), Vec3::Y),
+        Transform::from_xyz(-390.0, 215.0, 390.0).looking_at(Vec3::new(20.0, 0.0, -20.0), Vec3::Y),
     ));
 
     commands.spawn((
