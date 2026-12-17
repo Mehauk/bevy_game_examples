@@ -1,18 +1,23 @@
+use std::path::PathBuf;
+
 use bevy::{
     camera_controller::free_camera::FreeCamera, core_pipeline::tonemapping::Tonemapping, prelude::*,
 };
 use bevy_shader_kit::ShaderKitPlugin;
-use world_geology::viewer::{
+use world_geology::{TerrainKitPlugin, WorldGeologyPlugin};
+
+mod viewer;
+#[cfg(test)]
+mod wesl_probe;
+
+use viewer::{
     FlyCamera, HORIZON_COLOR, SUN_ILLUMINANCE, SUNLIGHT_DIRECTION, ViewerPlugin, horizon_haze,
     sky::sky_box, sky::sky_cubemap, sky_ambient,
 };
-use world_geology::{TerrainKitPlugin, WorldGeologyPlugin};
 
 fn main() {
     let mut asset_plugin = AssetPlugin::default();
-    if let Some(base) = bevy_shader_kit::root_base("assets") {
-        asset_plugin.file_path = base.display().to_string().replace('\\', "/");
-    }
+    asset_plugin.file_path = asset_root();
     let mut app = App::new();
     app.add_plugins(DefaultPlugins.set(asset_plugin))
         .add_plugins(ShaderKitPlugin)
@@ -22,9 +27,15 @@ fn main() {
         .insert_resource(ClearColor(HORIZON_COLOR))
         .insert_resource(sky_ambient())
         .add_systems(Startup, spawn_scene);
-    #[cfg(feature = "standalone")]
     app.add_plugins(bevy_brp_extras::BrpExtrasPlugin::default());
     app.run();
+}
+
+fn asset_root() -> String {
+    let beside_manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../example_assets");
+    let base = bevy_shader_kit::root_base("example_assets").unwrap_or(beside_manifest);
+    let absolute = std::path::absolute(&base).unwrap_or(base);
+    absolute.display().to_string().replace('\\', "/")
 }
 
 fn spawn_scene(mut commands: Commands, mut images: ResMut<Assets<Image>>) {

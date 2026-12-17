@@ -14,14 +14,14 @@ use bevy::window::PresentMode;
 use bevy::winit::{UpdateMode, WinitSettings};
 use bevy_shader_kit::shader_override::install_shader_override;
 
-use crate::marching_cubes::{
+use world_geology::marching_cubes::{
     BUILD_DENSITIES_SHADER_PATH, COLLISION_SHADER_PATH, CollisionProbeQueue, CollisionReply,
     CollisionRequest, MC_CELLS_SHADER_PATH, MC_INDICES_SHADER_PATH, MC_PREP_INDIRECT_SHADER_PATH,
     MC_VERTICES_SHADER_PATH, VoxelShaders,
 };
-use crate::streaming::GeologyViewer;
-use crate::streaming::RegenerateTerrain;
-use crate::streaming::voxel::{VoxelOcclusionView, VoxelStreamer, VoxelTelemetry, key_aabb};
+use world_geology::streaming::GeologyViewer;
+use world_geology::streaming::RegenerateTerrain;
+use world_geology::streaming::voxel::{VoxelOcclusionView, VoxelStreamer, VoxelTelemetry, key_aabb};
 
 pub mod sky;
 
@@ -67,7 +67,8 @@ impl GroundProbe {
     }
 }
 
-const SHADER_ASSET_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
+const SHADER_ASSET_ROOT: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/../../modules/world_geology/src");
 const EMBEDDED_PREFIX: &str = "embedded://world_geology/";
 const DENSITY_LIBRARY_SHADER: &str = "embedded://world_geology/shaders/voxel/density.wesl";
 const AO_LIBRARY_SHADER: &str = "embedded://world_geology/shaders/voxel/ao.wesl";
@@ -653,7 +654,7 @@ mod tests {
         assert!(world.resource::<VoxelShaders>().vertices.is_uuid());
     }
 
-    use crate::marching_cubes::{PROBE_PUSH_OUT, PROBE_RAYMARCH};
+    use world_geology::marching_cubes::{PROBE_PUSH_OUT, PROBE_RAYMARCH};
 
     fn reply(tag: u32, y: f32, hit: bool) -> CollisionReply {
         CollisionReply {
@@ -777,7 +778,7 @@ mod tests {
 
     #[test]
     fn the_teleport_points_start_in_open_air() {
-        let config = crate::GeologyConfig::default();
+        let config = world_geology::GeologyConfig::default();
         for point in TELEPORT_POINTS {
             assert!(
                 point.y > config.stream_ceiling(),
@@ -804,8 +805,8 @@ mod tests {
         );
     }
 
-    use crate::marching_cubes::BLOCK_METRES;
-    use crate::streaming::voxel::STREAM_RADIUS_METRES;
+    use world_geology::marching_cubes::BLOCK_METRES;
+    use world_geology::streaming::voxel::STREAM_RADIUS_METRES;
     use crate::wesl_probe::{VOXEL_RENDER, constant};
 
     #[test]

@@ -153,7 +153,8 @@ fn cloud_shape(direction: Vec3) -> (f32, f32) {
     (density, cover)
 }
 
-pub fn cloud_cover(direction: Vec3) -> f32 {
+#[cfg(test)]
+fn cloud_cover(direction: Vec3) -> f32 {
     cloud_shape(direction).1
 }
 
