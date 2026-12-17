@@ -26,8 +26,8 @@ use bevy_shader_kit::{
     WorldField, WorldGridSpec, uninit_sdf_image,
 };
 use bevy_splines::{
-    CorridorProfile, CrossSection, ExtrudeConfig, SampledSpline, SplineChannel, SplineSpec,
-    extrude_corridor,
+    CorridorProfile, CrossSection, ExtrudeConfig, SampledSpline, SplineChannel, SplineSpatialIndex,
+    SplineSpec, extrude_corridor,
 };
 use world_water::boat::{Boat, BoatPlugin, HULL_LENGTH};
 use world_water::bodies::bake::{
@@ -115,9 +115,40 @@ impl Pit {
 pub struct Staircase {
     pub steps: Vec<Step>,
     pub pits: Vec<Pit>,
+    pub channel: Option<RiverChannel>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RiverChannel {
+    pub spatial: SplineSpatialIndex,
+    pub width: SplineChannel<f32>,
+    pub head: f32,
+    pub mouth: f32,
+    pub depth: f32,
+}
+
+const CHANNEL_BANK: f32 = 1.5;
+
+impl RiverChannel {
+    fn carve(&self, base: f32, at: Vec2) -> f32 {
+        let hit = self.spatial.closest_point_xz(at);
+        let level = self.head + (self.mouth - self.head) * hit.u;
+        let bed = level - self.depth;
+        if base <= bed {
+            return base;
+        }
+        let half = self.width.sample(hit.u) * 0.5 + CHANNEL_BANK;
+        let t = (hit.distance_xz / half).clamp(0.0, 1.0);
+        base - (base - bed) * (1.0 - smooth_unit(t))
+    }
 }
 
 impl Staircase {
+    pub fn with_channel(mut self, channel: RiverChannel) -> Self {
+        self.channel = Some(channel);
+        self
+    }
+
     pub fn terrace() -> Self {
         Self {
             steps: vec![
@@ -159,6 +190,7 @@ impl Staircase {
                     floor: -2.0,
                 },
             ],
+            channel: None,
         }
     }
 }
@@ -204,11 +236,16 @@ impl Staircase {
 impl SeaBed for Staircase {
     fn ground_height(&self, x: f32, z: f32) -> f32 {
         let at = Vec2::new(x, z);
-        self.pits
+        let base = self
+            .pits
             .iter()
             .filter(|pit| pit.holds(at))
             .map(|pit| pit.floor)
-            .fold(self.terrace_height(x, z), f32::min)
+            .fold(self.terrace_height(x, z), f32::min);
+        match &self.channel {
+            Some(channel) => channel.carve(base, at),
+            None => base,
+        }
     }
 
     fn spill_height(&self, x: f32, z: f32) -> f32 {
@@ -716,10 +753,16 @@ fn demo_sea() -> SeaState {
 
 impl Plugin for DemoPlugin {
     fn build(&self, app: &mut App) {
-        let staircase = Staircase::terrace();
+        let route = river_route();
+        let staircase = Staircase::terrace().with_channel(RiverChannel {
+            spatial: SplineSpatialIndex::new(&route),
+            width: river_width(),
+            head: RIVER_HEAD,
+            mouth: RIVER_MOUTH,
+            depth: 2.0,
+        });
         let bodies = demo_bodies();
         let field = DemoField::bake(&staircase, &bodies);
-        let route = river_route();
         app.insert_resource(demo_sea())
             .insert_resource(staircase)
             .insert_resource(bodies)
@@ -2248,6 +2291,29 @@ mod tests {
         assert_eq!(staircase.ground_height(0.0, 0.0), 8.0);
         assert_eq!(staircase.ground_height(80.0, 0.0), 3.0);
         assert_eq!(staircase.ground_height(-120.0, 0.0), -2.0);
+    }
+
+    #[test]
+    fn the_river_channel_is_carved_below_its_water_level() {
+        let route = river_route();
+        let staircase = Staircase::terrace().with_channel(RiverChannel {
+            spatial: SplineSpatialIndex::new(&route),
+            width: river_width(),
+            head: RIVER_HEAD,
+            mouth: RIVER_MOUTH,
+            depth: 2.0,
+        });
+        let mouth = route.position_at_distance(route.total_length());
+        let bed = staircase.ground_height(mouth.x, mouth.z);
+        assert!(
+            bed <= RIVER_MOUTH - 1.5,
+            "the mouth bed must sit below the water so the dye reads: {bed}"
+        );
+        assert_eq!(
+            staircase.ground_height(0.0, 0.0),
+            8.0,
+            "the carve must not touch the plateau centre"
+        );
     }
 
     #[test]
