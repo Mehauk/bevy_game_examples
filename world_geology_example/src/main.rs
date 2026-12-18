@@ -4,7 +4,8 @@ use bevy::{
     camera_controller::free_camera::FreeCamera, core_pipeline::tonemapping::Tonemapping, prelude::*,
 };
 use bevy_shader_kit::ShaderKitPlugin;
-use world_geology::{TerrainKitPlugin, WorldGeologyPlugin};
+use world_geology::WorldGeologyPlugin;
+use world_geology::streaming::GeologyStreamAnchor;
 
 mod viewer;
 #[cfg(test)]
@@ -21,7 +22,6 @@ fn main() {
     let mut app = App::new();
     app.add_plugins(DefaultPlugins.set(asset_plugin))
         .add_plugins(ShaderKitPlugin)
-        .add_plugins(TerrainKitPlugin)
         .add_plugins(WorldGeologyPlugin)
         .add_plugins(ViewerPlugin)
         .insert_resource(ClearColor(HORIZON_COLOR))
@@ -51,6 +51,7 @@ fn spawn_scene(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
             ..default()
         }),
         FlyCamera,
+        GeologyStreamAnchor,
         FreeCamera {
             walk_speed: 60.0,
             run_speed: 240.0,

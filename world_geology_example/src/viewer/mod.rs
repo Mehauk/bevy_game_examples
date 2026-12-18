@@ -17,11 +17,10 @@ use bevy_shader_kit::shader_override::install_shader_override;
 use world_geology::marching_cubes::{
     BUILD_DENSITIES_SHADER_PATH, COLLISION_SHADER_PATH, CollisionProbeQueue, CollisionReply,
     CollisionRequest, MC_CELLS_SHADER_PATH, MC_INDICES_SHADER_PATH, MC_PREP_INDIRECT_SHADER_PATH,
-    MC_VERTICES_SHADER_PATH, VoxelShaders,
+    MC_VERTICES_SHADER_PATH, VoxelBuildQueue, VoxelShaders,
 };
 use world_geology::streaming::GeologyViewer;
-use world_geology::streaming::RegenerateTerrain;
-use world_geology::streaming::voxel::{VoxelOcclusionView, VoxelStreamer, VoxelTelemetry, key_aabb};
+use world_geology::streaming::voxel::{VoxelStreamer, key_aabb};
 
 pub mod sky;
 
@@ -163,6 +162,7 @@ impl Plugin for ViewerPlugin {
                 Update,
                 (
                     toggle_debug_modes,
+                    regenerate_on_demand,
                     toggle_uncapped,
                     reload_density_shaders,
                     draw_block_bounds,
@@ -299,8 +299,6 @@ fn toggle_debug_modes(
     keys: Res<ButtonInput<KeyCode>>,
     mut modes: ResMut<DebugModes>,
     mut wireframe: ResMut<WireframeConfig>,
-    mut occlusion: ResMut<VoxelOcclusionView>,
-    mut regen: ResMut<RegenerateTerrain>,
 ) {
     if keys.just_pressed(KeyCode::F2) {
         modes.wireframe = !modes.wireframe;
@@ -309,15 +307,21 @@ fn toggle_debug_modes(
     if keys.just_pressed(KeyCode::F3) {
         modes.block_bounds = !modes.block_bounds;
     }
-    if keys.just_pressed(KeyCode::F5) {
-        occlusion.0 = !occlusion.0;
-    }
-    if keys.just_pressed(KeyCode::F6) {
-        regen.0 = true;
-    }
     if keys.just_pressed(KeyCode::F7) {
         modes.ground_collision = !modes.ground_collision;
     }
+}
+
+fn regenerate_on_demand(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut streamer: ResMut<VoxelStreamer>,
+    mut status: ResMut<DensityHotReload>,
+) {
+    if !keys.just_pressed(KeyCode::F6) {
+        return;
+    }
+    streamer.invalidate();
+    status.message = "terrain rebuilt from scratch".to_string();
 }
 
 fn shader_file(embedded: &str) -> &str {
@@ -368,7 +372,6 @@ fn reload_density_shaders(
     assets: Res<AssetServer>,
     mut shaders: ResMut<Assets<Shader>>,
     mut voxel: ResMut<VoxelShaders>,
-    mut regen: ResMut<RegenerateTerrain>,
     mut status: ResMut<DensityHotReload>,
 ) {
     if !keys.just_pressed(KeyCode::F9) {
@@ -402,7 +405,6 @@ fn reload_density_shaders(
     voxel.vertices = vertices;
     voxel.indices = indices;
     voxel.collision = collision;
-    regen.0 = true;
     status.message = "density.wesl reloaded".to_string();
 }
 
@@ -520,35 +522,38 @@ fn spawn_hud(mut commands: Commands) {
 
 fn update_hud(
     diagnostics: Res<DiagnosticsStore>,
-    telemetry: Res<VoxelTelemetry>,
+    streamer: Res<VoxelStreamer>,
+    queue: Res<VoxelBuildQueue>,
     viewer: Res<GeologyViewer>,
     camera: Single<(Entity, &FreeCamera), With<FlyCamera>>,
     modes: Res<DebugModes>,
-    occlusion: Res<VoxelOcclusionView>,
     reload: Res<DensityHotReload>,
     probe: Res<GroundProbe>,
     pace: Res<RenderPace>,
     mut text: Single<&mut Text, With<HudText>>,
 ) {
     let (entity, camera) = *camera;
+    let health = queue.health();
     let fps = diagnostics
         .get(&FrameTimeDiagnosticsPlugin::FPS)
         .and_then(|d| d.smoothed())
         .unwrap_or(0.0);
     let rendered = format!(
-        "fps {fps:.0}{}   speed {:.0} m/s\naltitude {:.0} m\nvoxel pool {} occupied   {} free   empty {} (hits {})\ndrawn {}   skipped {}   evictions {}",
+        "fps {fps:.0}{}   speed {:.0} m/s\naltitude {:.0} m\nvoxel pool {} occupied   {} free   empty {} (hits {})\nqueued {}   dispatched {}   drawn {}   skipped {}   evictions {}",
         pace_note(&pace),
         camera.walk_speed,
         viewer.position.y,
-        telemetry.occupied,
-        telemetry.free,
-        telemetry.empty_cached,
-        telemetry.empty_hits,
-        telemetry.drawn,
-        telemetry.skipped,
-        telemetry.evictions,
+        streamer.pool.occupied_slots(),
+        streamer.pool.free_slots(),
+        streamer.pool.empty_cache_len(),
+        streamer.pool.empty_cache_hits(),
+        streamer.to_build.len(),
+        health.dispatched,
+        health.drawn,
+        health.skipped,
+        streamer.pool.evictions(),
     );
-    let rendered = format!("{rendered}{}", mode_line(&modes, occlusion.0));
+    let rendered = format!("{rendered}{}", mode_line(&modes));
     let rendered = if modes.ground_collision {
         let probed = probe
             .floor(entity)
@@ -577,16 +582,13 @@ fn pace_note(pace: &RenderPace) -> &'static str {
     }
 }
 
-fn mode_line(modes: &DebugModes, occlusion: bool) -> String {
+fn mode_line(modes: &DebugModes) -> String {
     let mut active: Vec<&str> = Vec::new();
     if modes.wireframe {
         active.push("wireframe");
     }
     if modes.block_bounds {
         active.push("bounds");
-    }
-    if occlusion {
-        active.push("ao");
     }
     if modes.ground_collision {
         active.push("collision");
@@ -630,13 +632,12 @@ mod tests {
     }
 
     #[test]
-    fn pressing_f9_installs_the_disk_shaders_and_regenerates() {
+    fn pressing_f9_installs_the_disk_shaders() {
         bevy::tasks::IoTaskPool::get_or_init(Default::default);
         let mut app = App::new();
         app.add_plugins(AssetPlugin::default())
             .init_asset::<Shader>()
             .init_resource::<VoxelShaders>()
-            .init_resource::<RegenerateTerrain>()
             .init_resource::<DensityHotReload>()
             .init_resource::<ButtonInput<KeyCode>>();
         app.world_mut()
@@ -645,7 +646,6 @@ mod tests {
         let reload = app.world_mut().register_system(reload_density_shaders);
         app.world_mut().run_system(reload).unwrap();
         let world = app.world();
-        assert!(world.resource::<RegenerateTerrain>().0);
         assert_eq!(
             world.resource::<DensityHotReload>().message,
             "density.wesl reloaded"
@@ -806,8 +806,8 @@ mod tests {
     }
 
     use world_geology::marching_cubes::BLOCK_METRES;
-    use world_geology::streaming::voxel::STREAM_RADIUS_METRES;
-    use crate::wesl_probe::{VOXEL_RENDER, constant};
+    use world_geology::streaming::GeologyStreamConfig;
+    use crate::wesl_probe::VOXEL_RENDER;
 
     #[test]
     fn the_haze_fades_into_the_sky_it_shares() {
@@ -821,17 +821,19 @@ mod tests {
 
     #[test]
     fn the_haze_is_opaque_before_blocks_stop_streaming() {
+        let stream = GeologyStreamConfig::default();
         let FogFalloff::Linear { start, end } = horizon_haze().falloff else {
             panic!("the viewer must haze linearly to match the streaming edge exactly");
         };
         assert!(
-            end >= STREAM_RADIUS_METRES,
-            "blocks vanish at {STREAM_RADIUS_METRES} m while the haze is still thin"
+            end >= stream.radius,
+            "blocks vanish at {} m while the haze is still thin",
+            stream.radius
         );
         assert!(
-            end <= STREAM_RADIUS_METRES + BLOCK_METRES,
+            end <= stream.radius + BLOCK_METRES,
             "haze closing after {} m leaves the stream edge in clear air",
-            STREAM_RADIUS_METRES + BLOCK_METRES
+            stream.radius + BLOCK_METRES
         );
         assert!(
             start >= 2.0 * BLOCK_METRES,
@@ -863,11 +865,40 @@ mod tests {
 
     #[test]
     fn the_far_dither_only_punctures_opaque_haze() {
-        let inner = constant(VOXEL_RENDER, "VOXEL_HORIZON_FADE_INNER");
+        let stream = GeologyStreamConfig::default();
         assert!(
-            inner >= HAZE_END_METRES,
-            "a dither starting at {inner} m punches holes in terrain still short of opaque haze"
+            stream.fade_inner >= HAZE_END_METRES,
+            "a dither starting at {} m punches holes in terrain still short of opaque haze",
+            stream.fade_inner
         );
+    }
+
+    #[test]
+    fn the_dither_distances_arrive_as_uniforms_not_shader_constants() {
+        assert!(
+            !VOXEL_RENDER.contains("VOXEL_HORIZON_FADE"),
+            "one demo's fog distances must not be baked into the library shader"
+        );
+        assert!(
+            VOXEL_RENDER.contains("horizon_fade"),
+            "the shader must read the fade distances out of the render uniform"
+        );
+    }
+
+    #[test]
+    fn pressing_f6_asks_the_streamer_to_rebuild_every_block() {
+        let mut app = App::new();
+        app.init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<VoxelStreamer>()
+            .init_resource::<DensityHotReload>();
+        let before = app.world().resource::<VoxelStreamer>().generation;
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::F6);
+        let regenerate = app.world_mut().register_system(regenerate_on_demand);
+        app.world_mut().run_system(regenerate).unwrap();
+        assert_eq!(app.world().resource::<VoxelStreamer>().generation, before + 1);
+        assert!(!app.world().resource::<DensityHotReload>().message.is_empty());
     }
 
     #[test]
