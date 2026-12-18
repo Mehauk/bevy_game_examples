@@ -20,6 +20,7 @@ use bevy::{
         TextureViewDimension,
     },
     shader::ShaderRef,
+    tasks::AsyncComputeTaskPool,
 };
 use bevy_shader_kit::{
     ShaderKitPlugin, SkyAtmosphere, SkyExt, SkyMaterial, WorldField, WorldGridSpec,
@@ -35,7 +36,8 @@ use world_water::bodies::bake::{
 use world_water::buoyancy::{BuoyancySystems, BuoyancyWaterSamples, Buoyant};
 use world_water::ripples::{RippleField, RippleSystems};
 use world_water::{
-    FftBakeReceiver, FftSwellField, OceanExclusionZone, SeaBed, SeaState, SeaViewer,
+    CoastalField, FftBakeReceiver, FftSwellField, OceanExclusionZone, SeaBed, SeaState, SeaViewer,
+    bake_coastal_field, coastal_rebake_needed, coast_swash_baked_at,
     UnderwaterPostProcess, WaterBodies, WaterBody, WaterBodyId, WaterBodyKind,
     WaterDye, WaterKitPlugin, WaterMaterial, WaterPlugin, WaterQualityConfig, WaterQuery,
     WaterSample, WaterSurface, WaveSpectrumWeights, apply_body_material, coast_swash_at,
@@ -48,6 +50,7 @@ mod boat;
 
 pub const WORLD_HALF: f32 = 300.0;
 pub const FIELD_CELLS: u32 = 512;
+pub const COAST_CELLS: u32 = 256;
 pub const TERRAIN_CELLS: u32 = 385;
 pub const SEA_LEVEL: f32 = 0.0;
 pub const RIVER_LEVEL: f32 = 3.0;
@@ -564,6 +567,7 @@ impl DemoField {
         sea: &SeaState,
         bed: B,
         baked: &BakedSwell,
+        coastal: Option<&CoastalField>,
         time: f32,
     ) -> WaterQuery {
         let surface = self.surface.clone();
@@ -583,6 +587,7 @@ impl DemoField {
         let coast = sea.coast_uniform();
         let coast_on = sea.coast_enabled;
         let swash_on = coast_on && sea.swells_enabled;
+        let shore = coastal.cloned();
         let spec = WorldGridSpec::new(resolution, bounds_min, size);
         let swell_at = move |at: Vec2| -> f32 {
             if !use_fft {
@@ -606,7 +611,12 @@ impl DemoField {
                 shore_vert_damp(rest)
             };
             let swash = if open_sea && swash_on {
-                coast_swash_at(&bed, sea_level, &coast, at.x, at.y, time)
+                match &shore {
+                    Some(field) => {
+                        coast_swash_baked_at(field, &bed, sea_level, &coast, at.x, at.y, time)
+                    }
+                    None => coast_swash_at(&bed, sea_level, &coast, at.x, at.y, time),
+                }
             } else {
                 0.0
             };
@@ -687,11 +697,23 @@ impl Plugin for DemoPlugin {
         let staircase = Staircase::terrace().with_river(&route, river_plunge());
         let bodies = demo_bodies();
         let (field, baked) = DemoField::bake(&staircase, &bodies);
-        app.insert_resource(demo_sea())
+        let sea = demo_sea();
+        let coastal = bake_coastal_field(
+            &staircase,
+            sea.sea_level,
+            sea.coast_uniform().swell_dir,
+            WorldGridSpec::new(
+                UVec2::splat(COAST_CELLS),
+                Vec2::splat(-WORLD_HALF),
+                Vec2::splat(2.0 * WORLD_HALF),
+            ),
+        );
+        app.insert_resource(sea)
             .insert_resource(staircase)
             .insert_resource(bodies)
             .insert_resource(field)
             .insert_resource(baked)
+            .insert_resource(coastal)
             .insert_resource(RiverRoute(route))
             .insert_resource(DemoWaterQuery::default())
             .init_resource::<SkyIbIBake>()
@@ -702,6 +724,7 @@ impl Plugin for DemoPlugin {
                 (
                     rebuild_demo_water_query,
                     upload_fields,
+                    rebake_coastal_on_tide,
                     sync_terrain_wetness,
                     sync_body_surfaces,
                     sync_sky_sun,
@@ -1061,6 +1084,8 @@ fn spawn_body_surfaces(
 
 fn upload_fields(
     field: Res<DemoField>,
+    coastal: Option<Res<CoastalField>>,
+    sea: Res<SeaState>,
     surface: Option<Res<WaterSurface>>,
     mut water: ResMut<Assets<WaterMaterial>>,
     shore: Query<&MeshMaterial3d<TerrainWetMaterial>>,
@@ -1081,6 +1106,12 @@ fn upload_fields(
         &field.spill,
     ));
     let flood = images.add(scalar_field_image(field.resolution, &field.depths));
+    let baked_shore = match &coastal {
+        Some(field) => Some((field.world_field(), images.add(field.map_image()))),
+        None => None,
+    };
+    let mut coast_settings = sea.coast_uniform();
+    coast_settings.baked = f32::from(baked_shore.is_some());
     for handle in surface.all() {
         let Some(mut material) = water.get_mut(handle) else {
             continue;
@@ -1089,6 +1120,11 @@ fn upload_fields(
         material.extension.terrain_height = terrain.clone();
         material.extension.flood_field = world;
         material.extension.flood_depth = flood.clone();
+        material.extension.coast_settings = coast_settings;
+        if let Some((shore_field, ref shore_map)) = baked_shore {
+            material.extension.coastal_field = shore_field;
+            material.extension.coastal_map = shore_map.clone();
+        }
     }
     for handle in &shore {
         let Some(mut material) = terrain_materials.get_mut(&handle.0) else {
@@ -1100,6 +1136,55 @@ fn upload_fields(
         material.extension.flood_depth = flood.clone();
     }
     *uploaded = true;
+}
+
+fn rebake_coastal_on_tide(
+    sea: Res<SeaState>,
+    staircase: Res<Staircase>,
+    mut coastal: ResMut<CoastalField>,
+    surface: Option<Res<WaterSurface>>,
+    mut water: ResMut<Assets<WaterMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+    mut pending: Local<Option<std::sync::mpsc::Receiver<CoastalField>>>,
+) {
+    if let Some(rx) = pending.as_ref() {
+        match rx.try_recv() {
+            Ok(fresh) => {
+                let map = images.add(fresh.map_image());
+                let world = fresh.world_field();
+                *coastal = fresh;
+                let mut coast_settings = sea.coast_uniform();
+                coast_settings.baked = 1.0;
+                if let Some(surface) = &surface {
+                    for handle in surface.all() {
+                        let Some(mut material) = water.get_mut(handle) else {
+                            continue;
+                        };
+                        material.extension.coast_settings = coast_settings;
+                        material.extension.coastal_field = world;
+                        material.extension.coastal_map = map.clone();
+                    }
+                }
+                *pending = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => *pending = None,
+        }
+        return;
+    }
+    let swell = sea.coast_uniform().swell_dir;
+    if !coastal_rebake_needed(&coastal, sea.sea_level, swell) {
+        return;
+    }
+    let bed = staircase.clone();
+    let level = sea.sea_level;
+    let spec = coastal.0.spec;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _task = AsyncComputeTaskPool::get()
+        .spawn(async move {
+            let _ = tx.send(bake_coastal_field(&bed, level, swell, spec));
+        });
+    *pending = Some(rx);
 }
 
 fn sync_body_surfaces(
@@ -1147,13 +1232,20 @@ fn rebuild_demo_water_query(
     sea: Res<SeaState>,
     field: Res<DemoField>,
     staircase: Res<Staircase>,
+    coastal: Option<Res<CoastalField>>,
     bake: Option<Res<FftBakeReceiver>>,
     mut baked: Local<BakedSwell>,
     mut shared: ResMut<DemoWaterQuery>,
 ) {
     baked.carry(&sea, bake.is_some());
     shared.fft_live = baked.swell.is_some();
-    shared.query = field.water_query(&sea, (*staircase).clone(), &baked, time.elapsed_secs());
+    shared.query = field.water_query(
+        &sea,
+        (*staircase).clone(),
+        &baked,
+        coastal.as_deref(),
+        time.elapsed_secs(),
+    );
 }
 
 fn sample_demo_water(
@@ -1791,7 +1883,7 @@ mod tests {
             (surface - 7.3).abs() < 0.5,
             "the crown reach floats near its knot: {surface}"
         );
-        let query = field.water_query(&demo_sea(), staircase.clone(), &BakedSwell::default(), 0.0);
+        let query = field.water_query(&demo_sea(), staircase.clone(), &BakedSwell::default(), None, 0.0);
         let sample = query.sample(on_course).expect("the river is water");
         assert!(
             sample.velocity.length() > 0.5,
@@ -1827,6 +1919,37 @@ mod tests {
     }
 
     #[test]
+    fn the_coastal_field_bakes_the_terrace_cliffs() {
+        let route = SampledSpline::from_spec(&SplineSpec::new(river_knots()))
+            .expect("the river spline has enough knots to compile");
+        let staircase = Staircase::terrace().with_river(&route, river_plunge());
+        let coastal = bake_coastal_field(
+            &staircase,
+            SEA_LEVEL,
+            Vec2::X,
+            WorldGridSpec::new(
+                UVec2::splat(128),
+                Vec2::splat(-WORLD_HALF),
+                Vec2::splat(2.0 * WORLD_HALF),
+            ),
+        );
+        let foot = coastal.sample_at(vec2(146.0, 0.0));
+        assert!(foot.sdf > 0.0, "the terrace foot sits in the sea: {}", foot.sdf);
+        assert!(
+            foot.cliff > 0.25,
+            "the terrace edge bakes a cliff: {}",
+            foot.cliff
+        );
+        let beach = coastal.sample_at(vec2(-230.0, 0.0));
+        assert!(
+            beach.sdf > 0.0 && beach.cliff < 0.2,
+            "the west ramp is a beach, not a cliff: sdf {} cliff {}",
+            beach.sdf,
+            beach.cliff
+        );
+    }
+
+    #[test]
     fn the_hull_rides_the_swells_not_a_flat_sea() {
         let (staircase, _, field) = world();
         let sea = demo_sea();
@@ -1834,7 +1957,7 @@ mod tests {
         let at = Vec2::new(200.0, 0.0);
         let readings: Vec<(f32, f32, f32)> = (0..12)
             .map(|hour| {
-                let query = field.water_query(&sea, staircase.clone(), &baked, hour as f32);
+                let query = field.water_query(&sea, staircase.clone(), &baked, None, hour as f32);
                 let stern = query.sample(at).expect("open sea");
                 let bow = query.sample(at + Vec2::Y * HULL_LENGTH).expect("open sea");
                 (
@@ -1874,7 +1997,7 @@ mod tests {
             for hour in 0..4 {
                 let time = hour as f32;
                 let sampled = field
-                    .water_query(&sea, staircase.clone(), &baked, time)
+                    .water_query(&sea, staircase.clone(), &baked, None, time)
                     .sample(at)
                     .expect("open sea");
                 let rendered = sea.shore_surface_height_at(&staircase, at.x, at.y, time);
@@ -1901,11 +2024,11 @@ mod tests {
             .map(|hour| {
                 let time = hour as f32;
                 let with = field
-                    .water_query(&coasted, staircase.clone(), &baked, time)
+                    .water_query(&coasted, staircase.clone(), &baked, None, time)
                     .sample(surf)
                     .expect("the surf is water");
                 let without = field
-                    .water_query(&beachless, staircase.clone(), &baked, time)
+                    .water_query(&beachless, staircase.clone(), &baked, None, time)
                     .sample(surf)
                     .expect("the surf is water");
                 (with.surface, without.surface)
@@ -1943,7 +2066,7 @@ mod tests {
     #[test]
     fn an_inland_sample_reports_its_own_body_and_depth() {
         let (staircase, _, field) = world();
-        let query = field.water_query(&demo_sea(), staircase.clone(), &BakedSwell::default(), 0.0);
+        let query = field.water_query(&demo_sea(), staircase.clone(), &BakedSwell::default(), None, 0.0);
         let lake = Vec2::ZERO;
         let sample = query.sample(lake).expect("the crown lake is water");
         assert_eq!(sample.body, WaterBodyId(1));
