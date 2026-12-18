@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use bevy::{
-    asset::RenderAssetUsages,
+    asset::{RenderAssetUsages, embedded_asset},
     camera::primitives::Aabb,
     camera_controller::free_camera::{FreeCamera, FreeCameraPlugin, FreeCameraState},
     core_pipeline::{prepass::DepthPrepass, tonemapping::Tonemapping},
@@ -28,17 +28,20 @@ use bevy_splines::{
     CorridorProfile, CrossSection, ExtrudeConfig, SampledSpline, SplineChannel, SplineSpec,
     extrude_corridor,
 };
-use world_water::boat::{Boat, BoatPlugin, HULL_LENGTH};
 use world_water::bodies::bake::{LakeBasinShape, RiverSpline, WaterBakeSpec, bake_water_field};
 use world_water::buoyancy::{BuoyancySystems, BuoyancyWaterSamples, Buoyant};
 use world_water::ripples::{RippleField, RippleSystems};
 use world_water::{
     FftBakeReceiver, FftSwellField, OceanExclusionZone, SeaBed, SeaState, SeaViewer,
-    UnderwaterPostProcess, WaterBodies, WaterBody, WaterBodyId, WaterBodyKind, WaterBodyMaterial,
+    UnderwaterPostProcess, WaterBodies, WaterBody, WaterBodyId, WaterBodyKind,
     WaterDye, WaterKitPlugin, WaterMaterial, WaterPlugin, WaterQualityConfig, WaterQuery,
-    WaterSample, WaterSurface, WaveSpectrumWeights, coast_swash_at, scalar_field_image,
-    sea_surface_offset, shore_vert_damp, terrain_field_image,
+    WaterSample, WaterSurface, WaveSpectrumWeights, apply_body_material, coast_swash_at,
+    scalar_field_image, sea_surface_offset, shore_vert_damp, terrain_field_image,
 };
+
+use crate::boat::{Boat, BoatPlugin, HULL_LENGTH};
+
+mod boat;
 
 pub const WORLD_HALF: f32 = 300.0;
 pub const FIELD_CELLS: u32 = 512;
@@ -863,7 +866,7 @@ impl Default for TerrainWetExt {
 
 impl MaterialExtension for TerrainWetExt {
     fn fragment_shader() -> ShaderRef {
-        "embedded://world_water/shaders/terrain/wet_sand.wesl".into()
+        "embedded://world_water_example/shaders/wet_sand.wesl".into()
     }
 }
 
@@ -1019,47 +1022,6 @@ fn upload_fields(
         material.extension.flood_depth = flood.clone();
     }
     *uploaded = true;
-}
-
-fn apply_body_material(material: &mut WaterMaterial, body: &WaterBodyMaterial, flow: Vec2) {
-    let extension = &mut material.extension;
-    extension.dye_settings = body.dye;
-    extension.caustics_settings = body.caustics;
-    extension.params.optics = body.optics;
-    extension.params.reflection_sphere = body.reflection_sphere;
-    extension.params.reflection_sphere_on = if body.reflection_sphere.w > 0.0 {
-        1.0
-    } else {
-        0.0
-    };
-    extension.params.wave_energy *= body.waves.fft;
-    extension.fft_params.swell_strength *= body.waves.fft;
-    extension.fft_params.chop_strength *= body.waves.fft;
-    for wave in extension
-        .swells
-        .waves
-        .iter_mut()
-        .take(extension.swells.count as usize)
-    {
-        wave.amplitude *= body.waves.gerstner;
-        wave.steepness *= body.waves.gerstner;
-    }
-    extension.detail_settings.normal_gain = body.waves.fbm_amplitude;
-    extension.detail_settings.detail_scale = body.waves.fbm_frequency;
-    extension.detail_settings.flow_speed = body.waves.fbm_speed;
-    let overrides = body.overrides;
-    let base = &mut material.base;
-    if overrides.transparency < 1.0 {
-        base.alpha_mode = AlphaMode::Blend;
-        base.specular_transmission = 0.0;
-    }
-    base.base_color.set_alpha(overrides.transparency);
-    base.reflectance = (base.reflectance * overrides.reflection).min(overrides.fresnel_limit);
-    base.perceptual_roughness =
-        (base.perceptual_roughness * overrides.roughness_scale).clamp(0.0, 1.0);
-    if flow.length_squared() > 0.0 {
-        extension.detail_settings.drift = flow;
-    }
 }
 
 fn sync_body_surfaces(
@@ -1406,6 +1368,7 @@ fn main() {
             ..default()
         })
         .add_plugins(brp_extras_plugin());
+    embedded_asset!(app, "shaders/wet_sand.wesl");
     register_scene_types(&mut app);
     app.add_systems(Startup, spawn_view);
     app.run();
@@ -1509,7 +1472,7 @@ fn spawn_view(
 mod tests {
     use super::*;
     use bevy::time::TimeUpdateStrategy;
-    use world_water::boat::patrol_circuit;
+    use crate::boat::patrol_circuit;
     use world_water::{
         BodyOverrideChannels, FftWaterParams, RippleSet, SwellSet, SwellWave, WakeSet,
         WaterMaterialExt, WaterParams, WaveSpectrumWeights,
@@ -1643,9 +1606,7 @@ mod tests {
 
     #[test]
     fn the_wet_sand_shader_binds_the_wetness_fields() {
-        let shader = include_str!(
-            "../../../modules/world_water/src/shaders/terrain/wet_sand.wesl"
-        );
+        let shader = include_str!("shaders/wet_sand.wesl");
         assert!(
             shader.contains("@binding(121)"),
             "the wet levels ride in the material bind group"
@@ -1653,12 +1614,61 @@ mod tests {
         assert!(shader.contains("terrain_height_at(pbr_input.world_position.xz)"));
         assert!(shader.contains("flood_depth_at(pbr_input.world_position.xz)"));
         assert!(
-            shader.contains("max(water_height, wetness_height)"),
+            shader.contains("wetness_at("),
+            "the demo look rides the library's wetness math"
+        );
+        assert!(
+            shader.contains("apply_wet_pbr("),
+            "and the library's wet PBR response"
+        );
+        assert!(
+            shader.contains("pbr_input.material.reflectance = wet_pbr.reflectance;"),
+            "the wet response writes back through the material"
+        );
+        let wetness = include_str!(
+            "../../../modules/world_water/src/shaders/water/wetness.wesl"
+        );
+        assert!(
+            wetness.contains("max(water_height, wetness_height)"),
             "the wet band rides the higher of the sea level and the soaked line"
         );
-        assert!(shader.contains("const WET_DARKEN: f32 = 0.44;"));
-        assert!(shader.contains("const WET_ROUGHNESS: f32 = 0.06;"));
-        assert!(shader.contains("const WET_REFLECTANCE: f32 = 0.65;"));
+        assert!(wetness.contains("const WET_DARKEN: f32 = 0.44;"));
+        assert!(wetness.contains("const WET_ROUGHNESS: f32 = 0.06;"));
+        assert!(wetness.contains("const WET_REFLECTANCE: f32 = 0.65;"));
+    }
+
+    #[test]
+    fn the_wet_sand_shader_validates_as_wgsl() {
+        use bevy_shader_kit::test_utils::{MultiRootResolver, transpile_with_defs};
+        let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let resolver = MultiRootResolver::new()
+            .with_package("world_water", manifest.join("../../modules/world_water/src"))
+            .with_package("world_water_example", manifest.join("src"))
+            .with_package(
+                "bevy_shader_kit",
+                manifest.join("../../crates/bevy_shader_kit/src"),
+            )
+            .with_bevy_stubs();
+        let source = include_str!("shaders/wet_sand.wesl");
+        resolver
+            .validate("world_water_example", "shaders/wet_sand", source)
+            .unwrap_or_else(|error| panic!("wet_sand.wesl failed WGSL validation:\n{error}"));
+        let wgsl = transpile_with_defs(
+            &resolver,
+            "world_water_example",
+            "shaders/wet_sand",
+            &[],
+            true,
+        )
+        .expect("the wet sand shader transpiles");
+        assert!(
+            wgsl.contains("terrain_height_at"),
+            "the wet band must follow the same ground the water shades against"
+        );
+        assert!(
+            wgsl.contains("flood_depth_at"),
+            "standing flood must soak the sand"
+        );
     }
 
     #[test]
