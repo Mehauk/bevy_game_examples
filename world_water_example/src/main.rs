@@ -25,10 +25,13 @@ use bevy_shader_kit::{
     ShaderKitPlugin, SkyAtmosphere, SkyExt, SkyMaterial, WorldField, WorldGridSpec,
 };
 use bevy_splines::{
-    CorridorProfile, CrossSection, ExtrudeConfig, SampledSpline, SplineChannel, SplineSpec,
-    extrude_corridor,
+    CorridorProfile, CrossSection, ExtrudeConfig, SampledSpline, SplineChannel, SplineSpatialIndex,
+    SplineSpec, extrude_corridor,
 };
-use world_water::bodies::bake::{LakeBasinShape, RiverSpline, WaterBakeSpec, bake_water_field};
+use world_water::bodies::bake::{
+    BakedWaterField, LakeBasinShape, RiverSpline, WaterBakeSpec, bake_water_field,
+    tag_river_corridor,
+};
 use world_water::buoyancy::{BuoyancySystems, BuoyancyWaterSamples, Buoyant};
 use world_water::ripples::{RippleField, RippleSystems};
 use world_water::{
@@ -50,6 +53,10 @@ pub const SEA_LEVEL: f32 = 0.0;
 pub const RIVER_LEVEL: f32 = 3.0;
 pub const RIVER_WIDTH: f32 = 9.0;
 pub const RIVER_SPEED: f32 = 1.0;
+pub const RIVER_BED_DEPTH: f32 = 0.8;
+pub const RIVER_BANK_SHOULDER: f32 = 1.5;
+pub const PLUNGE_POOL_FLOOR: f32 = -2.8;
+pub const PLUNGE_POOL_RADIUS: f32 = 6.0;
 
 const TERRAIN_STEP: f32 = 2.0 * WORLD_HALF / (TERRAIN_CELLS - 1) as f32;
 
@@ -60,7 +67,7 @@ const fn cells(count: i32) -> f32 {
 pub const LAKE_CROWN: (Vec2, Vec2) = (Vec2::splat(cells(-18)), Vec2::splat(cells(18)));
 pub const LAKE_TERRACE: (Vec2, Vec2) = (vec2(cells(40), cells(-10)), vec2(cells(62), cells(10)));
 pub const LAKE_SHORE: (Vec2, Vec2) = (vec2(cells(-90), cells(-12)), vec2(cells(-70), cells(12)));
-pub const RIVER_BOUNDS: (Vec2, Vec2) = (vec2(cells(68), cells(-92)), vec2(cells(90), cells(92)));
+pub const RIVER_BOUNDS: (Vec2, Vec2) = (vec2(24.0, -122.0), vec2(144.0, -8.0));
 
 const LAKE_CROWN_LEVEL: f32 = 10.5;
 const LAKE_TERRACE_LEVEL: f32 = 5.5;
@@ -106,10 +113,19 @@ impl Pit {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct RiverCarve {
+    pub index: SplineSpatialIndex,
+    pub width: SplineChannel<f32>,
+    pub depth: f32,
+    pub pool: Vec4,
+}
+
 #[derive(Clone, Debug, Resource)]
 pub struct Staircase {
     pub steps: Vec<Step>,
     pub pits: Vec<Pit>,
+    pub river: Option<RiverCarve>,
 }
 
 impl Staircase {
@@ -154,7 +170,35 @@ impl Staircase {
                     floor: -2.0,
                 },
             ],
+            river: None,
         }
+    }
+
+    pub fn with_river(mut self, route: &SampledSpline, pool: Vec4) -> Self {
+        self.river = Some(RiverCarve {
+            index: SplineSpatialIndex::new(route),
+            width: river_width_channel(1.0),
+            depth: RIVER_BED_DEPTH,
+            pool,
+        });
+        self
+    }
+
+    fn river_bed(&self, at: Vec2) -> f32 {
+        let Some(carve) = &self.river else {
+            return f32::MAX;
+        };
+        let hit = carve.index.closest_point_xz(at);
+        let reach = carve.width.sample(hit.u) * 0.5 + RIVER_BANK_SHOULDER;
+        if hit.distance_xz > reach {
+            return f32::MAX;
+        }
+        let t = hit.distance_xz / reach;
+        let bed = hit.closest_point.y - carve.depth * (1.0 - t * t);
+        let rim = hit.closest_point.y;
+        let pool_t = (at.distance(carve.pool.xy()) / carve.pool.w).clamp(0.0, 1.0);
+        let bowl = carve.pool.z + (rim - carve.pool.z) * pool_t * pool_t;
+        bed.min(bowl)
     }
 }
 
@@ -199,11 +243,13 @@ impl Staircase {
 impl SeaBed for Staircase {
     fn ground_height(&self, x: f32, z: f32) -> f32 {
         let at = Vec2::new(x, z);
-        self.pits
+        let pit = self
+            .pits
             .iter()
             .filter(|pit| pit.holds(at))
             .map(|pit| pit.floor)
-            .fold(self.terrace_height(x, z), f32::min)
+            .fold(self.terrace_height(x, z), f32::min);
+        pit.min(self.river_bed(at))
     }
 
     fn spill_height(&self, x: f32, z: f32) -> f32 {
@@ -220,15 +266,36 @@ pub struct RiverRoute(pub SampledSpline);
 
 pub fn river_knots() -> Vec<Vec3> {
     [
-        (122.0, -cells(92)),
-        (130.0, -70.0),
-        (116.0, 0.0),
-        (130.0, 70.0),
-        (122.0, cells(92)),
+        (30.0, -15.0, 10.6),
+        (50.0, -27.0, 9.8),
+        (72.0, -46.0, 7.3),
+        (97.0, -67.0, 7.3),
+        (102.0, -71.0, 2.1),
+        (110.0, -77.0, 1.9),
+        (130.0, -95.0, 1.0),
+        (152.0, -115.0, 0.0),
     ]
     .into_iter()
-    .map(|(x, z)| Vec3::new(x, RIVER_LEVEL, z))
+    .map(|(x, z, y)| Vec3::new(x, y, z))
     .collect()
+}
+
+pub fn river_plunge() -> Vec4 {
+    let foot = river_knots()[4];
+    vec4(foot.x, foot.z, PLUNGE_POOL_FLOOR, PLUNGE_POOL_RADIUS)
+}
+
+pub fn river_width_channel(scale: f32) -> SplineChannel<f32> {
+    SplineChannel::new(
+        [
+            (0.0, 9.0),
+            (0.5, 9.0),
+            (0.58, 15.0),
+            (0.66, 9.0),
+            (1.0, 11.0),
+        ]
+        .map(|(u, width)| (u, width * scale)),
+    )
 }
 
 pub fn demo_bodies() -> WaterBodies {
@@ -288,19 +355,14 @@ fn lake_polygon(bounds: (Vec2, Vec2)) -> Vec<Vec2> {
 }
 
 fn bake_shapes() -> (Vec<RiverSpline>, Vec<LakeBasinShape>) {
-    let bed_knots: Vec<Vec3> = river_knots()
-        .into_iter()
-        .map(|knot| vec3(knot.x, 0.0, knot.z))
-        .collect();
-    let spec = SplineSpec::new(bed_knots);
+    let spec = SplineSpec::new(river_knots());
     let river = RiverSpline::new(
         WaterBodyId(4),
         spec,
-        SplineChannel::constant(RIVER_WIDTH),
+        river_width_channel(1.0),
         SplineChannel::constant(RIVER_SPEED),
-        RIVER_LEVEL,
-        RIVER_LEVEL,
-    );
+    )
+    .enforce_downward();
     let lakes: Vec<LakeBasinShape> = [
         (WaterBodyId(1), LAKE_CROWN, LAKE_CROWN_LEVEL),
         (WaterBodyId(2), LAKE_TERRACE, LAKE_TERRACE_LEVEL),
@@ -388,7 +450,7 @@ fn blend_corners<T: Corner>(
 }
 
 impl DemoField {
-    pub fn bake(bed: &Staircase, bodies: &WaterBodies) -> Self {
+    pub fn bake(bed: &Staircase, bodies: &WaterBodies) -> (Self, BakedWaterField) {
         let resolution = UVec2::splat(FIELD_CELLS);
         let size = Vec2::splat(2.0 * WORLD_HALF);
         let bounds_min = Vec2::splat(-WORLD_HALF);
@@ -447,18 +509,21 @@ impl DemoField {
                 );
             }
         }
-        Self {
-            resolution,
-            bounds_min,
-            size,
-            heights,
-            spill,
-            depths,
-            surface: Arc::new(surface),
-            flow: Arc::new(flow),
-            water_depths: Arc::new(water_depths),
-            body_ids: Arc::new(body_ids),
-        }
+        (
+            Self {
+                resolution,
+                bounds_min,
+                size,
+                heights,
+                spill,
+                depths,
+                surface: Arc::new(surface),
+                flow: Arc::new(flow),
+                water_depths: Arc::new(water_depths),
+                body_ids: Arc::new(body_ids),
+            },
+            baked,
+        )
     }
 
     pub fn world_field(&self) -> WorldField {
@@ -617,15 +682,16 @@ fn demo_sea() -> SeaState {
 
 impl Plugin for DemoPlugin {
     fn build(&self, app: &mut App) {
-        let staircase = Staircase::terrace();
-        let bodies = demo_bodies();
-        let field = DemoField::bake(&staircase, &bodies);
         let route = SampledSpline::from_spec(&SplineSpec::new(river_knots()))
             .expect("the river spline has enough knots to compile");
+        let staircase = Staircase::terrace().with_river(&route, river_plunge());
+        let bodies = demo_bodies();
+        let (field, baked) = DemoField::bake(&staircase, &bodies);
         app.insert_resource(demo_sea())
             .insert_resource(staircase)
             .insert_resource(bodies)
             .insert_resource(field)
+            .insert_resource(baked)
             .insert_resource(RiverRoute(route))
             .insert_resource(DemoWaterQuery::default())
             .init_resource::<SkyIbIBake>()
@@ -929,6 +995,7 @@ fn spawn_body_surfaces(
     mut water: ResMut<Assets<WaterMaterial>>,
     bodies: Res<WaterBodies>,
     field: Res<DemoField>,
+    baked: Res<BakedWaterField>,
     route: Res<RiverRoute>,
     surface: Option<Res<WaterSurface>>,
     mut spawned: Local<bool>,
@@ -946,13 +1013,24 @@ fn spawn_body_surfaces(
     for body in bodies.iter() {
         let mesh = match body.kind {
             WaterBodyKind::Ocean => continue,
-            WaterBodyKind::RiverSpline => extrude_corridor(
-                &route.0,
-                &CorridorProfile::uniform(RIVER_WIDTH * 0.5, 0.0, 1.0),
-                &CrossSection::ribbon(LAKE_CELLS),
-                &ExtrudeConfig::default(),
-                None,
-            ),
+            WaterBodyKind::RiverSpline => {
+                let profile = CorridorProfile {
+                    half_width: river_width_channel(0.5),
+                    ..CorridorProfile::uniform(RIVER_WIDTH * 0.5, 0.0, 1.0)
+                };
+                let mut mesh = extrude_corridor(
+                    &route.0,
+                    &profile,
+                    &CrossSection::ribbon(LAKE_CELLS),
+                    &ExtrudeConfig {
+                        uv_length: 1.0,
+                        ..default()
+                    },
+                    None,
+                );
+                tag_river_corridor(&mut mesh, &baked);
+                mesh
+            }
             WaterBodyKind::LakeBasin | WaterBodyKind::CustomMesh => {
                 grid_quad(body.bounds, body.base_level, LAKE_CELLS)
             }
@@ -1047,6 +1125,10 @@ fn sync_body_surfaces(
         };
         *material = twin.clone();
         material.extension.params.ocean_body = 0.0;
+        if data.kind == WaterBodyKind::RiverSpline {
+            material.extension.params.body_follows_mesh = 1.0;
+            material.extension.params.chute_waves = 0.06;
+        }
         apply_body_material(&mut material, &data.material, body.flow);
         let level = data.base_level + tide;
         material.extension.params.water_height = level;
@@ -1479,9 +1561,11 @@ mod tests {
     };
 
     fn world() -> (Staircase, WaterBodies, DemoField) {
-        let staircase = Staircase::terrace();
+        let route = SampledSpline::from_spec(&SplineSpec::new(river_knots()))
+            .expect("the river spline has enough knots to compile");
+        let staircase = Staircase::terrace().with_river(&route, river_plunge());
         let bodies = demo_bodies();
-        let field = DemoField::bake(&staircase, &bodies);
+        let (field, _) = DemoField::bake(&staircase, &bodies);
         (staircase, bodies, field)
     }
 
@@ -1695,7 +1779,7 @@ mod tests {
     #[test]
     fn the_river_ribbon_holds_water_across_the_terrace() {
         let (staircase, bodies, field) = world();
-        let on_course = Vec2::new(116.0, 0.0);
+        let on_course = Vec2::new(72.0, -46.0);
         assert_eq!(
             bodies.body_at(on_course).map(|b| b.kind),
             Some(WaterBodyKind::RiverSpline)
@@ -1703,13 +1787,42 @@ mod tests {
         let surface = field
             .surface_at(on_course.x, on_course.y)
             .expect("the river floats");
-        assert!((surface - RIVER_LEVEL).abs() < 1.0e-4);
+        assert!(
+            (surface - 7.3).abs() < 0.5,
+            "the crown reach floats near its knot: {surface}"
+        );
         let query = field.water_query(&demo_sea(), staircase.clone(), &BakedSwell::default(), 0.0);
         let sample = query.sample(on_course).expect("the river is water");
         assert!(
             sample.velocity.length() > 0.5,
             "the baked river carries its flow to the water query: {:?}",
             sample.velocity
+        );
+    }
+
+    #[test]
+    fn the_river_falls_into_its_plunge_pool() {
+        let (staircase, _, field) = world();
+        let crown = field
+            .surface_at(30.0, -15.0)
+            .expect("the crown reach floats");
+        let estuary = field
+            .surface_at(150.0, -113.0)
+            .expect("the estuary floats");
+        assert!(
+            crown > estuary + 5.0,
+            "the river descends to the sea: {crown} -> {estuary}"
+        );
+        let foot = river_knots()[4];
+        assert!(
+            staircase.ground_height(foot.x, foot.z) <= PLUNGE_POOL_FLOOR + 0.1,
+            "the fall scoops a plunge pool"
+        );
+        let chute = field.flow_at(foot.x, foot.z);
+        let upper = field.flow_at(50.0, -27.0);
+        assert!(
+            chute.length() > upper.length(),
+            "the chute rushes faster than the crown: {chute:?} vs {upper:?}"
         );
     }
 
@@ -1813,7 +1926,7 @@ mod tests {
             Vec2::ZERO,
             Vec2::new(80.0, 0.0),
             Vec2::new(-124.0, 0.0),
-            Vec2::new(122.0, 0.0),
+            Vec2::new(72.0, -46.0),
         ] {
             assert_ne!(
                 bodies.body_at(at).map(|body| body.id),
