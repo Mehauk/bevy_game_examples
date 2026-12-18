@@ -21,7 +21,9 @@ use bevy::{
     },
     shader::ShaderRef,
 };
-use bevy_shader_kit::{ShaderKitPlugin, SkyAtmosphere, SkyExt, SkyMaterial, WorldField};
+use bevy_shader_kit::{
+    ShaderKitPlugin, SkyAtmosphere, SkyExt, SkyMaterial, WorldField, WorldGridSpec,
+};
 use bevy_splines::{
     CorridorProfile, CrossSection, ExtrudeConfig, SampledSpline, SplineChannel, SplineSpec,
     extrude_corridor,
@@ -34,8 +36,8 @@ use world_water::{
     FftBakeReceiver, FftSwellField, OceanExclusionZone, SeaBed, SeaState, SeaViewer,
     UnderwaterPostProcess, WaterBodies, WaterBody, WaterBodyId, WaterBodyKind, WaterBodyMaterial,
     WaterDye, WaterKitPlugin, WaterMaterial, WaterPlugin, WaterQualityConfig, WaterQuery,
-    WaterSample, WaterSurface, WaveSpectrumWeights, scalar_field_image,
-    shore_vert_damp, terrain_field_image,
+    WaterSample, WaterSurface, WaveSpectrumWeights, coast_swash_at, scalar_field_image,
+    sea_surface_offset, shore_vert_damp, terrain_field_image,
 };
 
 pub const WORLD_HALF: f32 = 300.0;
@@ -325,6 +327,63 @@ pub struct DemoField {
     pub body_ids: Arc<Vec<WaterBodyId>>,
 }
 
+trait Corner: Copy {
+    fn mixed(self, other: Self, t: f32) -> Self;
+
+    fn dry(self) -> bool;
+}
+
+impl Corner for f32 {
+    fn mixed(self, other: Self, t: f32) -> Self {
+        self.lerp(other, t)
+    }
+
+    fn dry(self) -> bool {
+        !self.is_finite()
+    }
+}
+
+impl Corner for Vec2 {
+    fn mixed(self, other: Self, t: f32) -> Self {
+        self.lerp(other, t)
+    }
+
+    fn dry(self) -> bool {
+        !self.is_finite()
+    }
+}
+
+fn blend_corners<T: Corner>(
+    spec: &WorldGridSpec,
+    values: &[T],
+    at: Vec2,
+    slot: usize,
+) -> Option<T> {
+    let still = values[slot];
+    if still.dry() {
+        return None;
+    }
+    let pos = spec.corner_pos(at.x, at.y);
+    let weight = pos - pos.floor();
+    let last = spec.resolution - UVec2::splat(1);
+    let column = pos.x as usize;
+    let row = pos.y as usize;
+    let east = (column + 1).min(last.x as usize);
+    let north = (row + 1).min(last.y as usize);
+    let stride = spec.resolution.x as usize;
+    let corner = |column: usize, row: usize| {
+        let value = values[row * stride + column];
+        if value.dry() {
+            still
+        } else {
+            value
+        }
+    };
+    let near = corner(column, row).mixed(corner(east, row), weight.x);
+    let far = corner(column, north).mixed(corner(east, north), weight.x);
+    Some(near.mixed(far, weight.y))
+}
+
 impl DemoField {
     pub fn bake(bed: &Staircase, bodies: &WaterBodies) -> Self {
         let resolution = UVec2::splat(FIELD_CELLS);
@@ -432,7 +491,13 @@ impl DemoField {
             .unwrap_or(Vec2::ZERO)
     }
 
-    pub fn water_query(&self, sea: &SeaState, baked: &BakedSwell, time: f32) -> WaterQuery {
+    pub fn water_query<B: SeaBed + Send + Sync + 'static>(
+        &self,
+        sea: &SeaState,
+        bed: B,
+        baked: &BakedSwell,
+        time: f32,
+    ) -> WaterQuery {
         let surface = self.surface.clone();
         let flow = self.flow.clone();
         let depths = self.water_depths.clone();
@@ -441,6 +506,7 @@ impl DemoField {
         let bounds_min = self.bounds_min;
         let size = self.size;
         let tide = sea.sea_level - sea.base_level;
+        let sea_level = sea.sea_level;
         let swells = sea.effective_swells();
         let (swell_gain, chop_gain) = sea.effective_fft_strengths();
         let baked_swell = baked.swell.clone();
@@ -448,7 +514,9 @@ impl DemoField {
         let use_fft = sea.fft_enabled && sea.swells_enabled && baked.swell.is_some();
         let coast = sea.coast_uniform();
         let coast_on = sea.coast_enabled;
-        let crest_at = move |at: Vec2| -> f32 {
+        let swash_on = coast_on && sea.swells_enabled;
+        let spec = WorldGridSpec::new(resolution, bounds_min, size);
+        let swell_at = move |at: Vec2| -> f32 {
             if !use_fft {
                 return swells.height_at(at.x, at.y, time, 0.0);
             }
@@ -460,6 +528,22 @@ impl DemoField {
             }
             height
         };
+        let crest_at = move |at: Vec2, open_sea: bool| -> f32 {
+            let rest = sea_level - bed.ground_height(at.x, at.y);
+            let damp = if !open_sea {
+                0.0
+            } else if coast_on {
+                coast.vert_damp(rest)
+            } else {
+                shore_vert_damp(rest)
+            };
+            let swash = if open_sea && swash_on {
+                coast_swash_at(&bed, sea_level, &coast, at.x, at.y, time)
+            } else {
+                0.0
+            };
+            sea_surface_offset(swell_at(at) * damp, swash, rest)
+        };
         let mut query = WaterQuery::new();
         query.push(move |at| {
             let cell = (at - bounds_min) * resolution.as_vec2() / size;
@@ -470,31 +554,20 @@ impl DemoField {
                 return None;
             }
             let slot = row as usize * resolution.x as usize + column as usize;
-            let level = surface[slot];
-            if !level.is_finite() {
-                return None;
-            }
+            let level = blend_corners(&spec, surface.as_slice(), at, slot)?;
             let body = body_ids[slot];
             let open_sea = body == WaterBodyId::OCEAN;
-            let drift = flow[slot];
-            let damp = if open_sea {
-                if coast_on {
-                    coast.vert_damp(depths[slot])
-                } else {
-                    shore_vert_damp(depths[slot])
-                }
-            } else {
-                0.0
-            };
-            let crest = crest_at(at) * damp;
+            let drift = blend_corners(&spec, flow.as_slice(), at, slot).unwrap_or(Vec2::ZERO);
+            let rest = blend_corners(&spec, depths.as_slice(), at, slot).unwrap_or(depths[slot]);
+            let crest = crest_at(at, open_sea);
             let step = 0.5;
-            let east = crest_at(at + Vec2::X * step) * damp;
-            let north = crest_at(at + Vec2::Y * step) * damp;
+            let east = crest_at(at + Vec2::X * step, open_sea);
+            let north = crest_at(at + Vec2::Y * step, open_sea);
             Some(WaterSample {
                 surface: level + tide + crest,
                 normal: vec3((crest - east) / step, 1.0, (crest - north) / step).normalize(),
                 velocity: vec3(drift.x, 0.0, drift.y),
-                depth: depths[slot],
+                depth: rest,
                 body,
             })
         });
@@ -1029,13 +1102,14 @@ fn rebuild_demo_water_query(
     time: Res<Time>,
     sea: Res<SeaState>,
     field: Res<DemoField>,
+    staircase: Res<Staircase>,
     bake: Option<Res<FftBakeReceiver>>,
     mut baked: Local<BakedSwell>,
     mut shared: ResMut<DemoWaterQuery>,
 ) {
     baked.carry(&sea, bake.is_some());
     shared.fft_live = baked.swell.is_some();
-    shared.query = field.water_query(&sea, &baked, time.elapsed_secs());
+    shared.query = field.water_query(&sea, (*staircase).clone(), &baked, time.elapsed_secs());
 }
 
 fn sample_demo_water(
@@ -1458,6 +1532,51 @@ mod tests {
         assert_eq!(ground, vec![12.0, 7.0, 2.0, -3.0, -9.0]);
     }
 
+    fn ramp_grid(resolution: u32) -> (WorldGridSpec, Vec<f32>) {
+        let size = Vec2::splat(resolution as f32 * 2.0);
+        let spec = WorldGridSpec::new(UVec2::splat(resolution), -size * 0.5, size);
+        let values = (0..resolution)
+            .flat_map(|row| (0..resolution).map(move |column| column as f32 + row as f32 * 4.0))
+            .collect();
+        (spec, values)
+    }
+
+    fn cell_centres(spec: &WorldGridSpec) -> (Vec2, Vec2) {
+        let west = spec.bounds_min + Vec2::splat(0.5) * spec.cell;
+        (west, west + Vec2::X * spec.cell.x)
+    }
+
+    #[test]
+    fn the_query_reads_between_cells_not_inside_one() {
+        let (spec, values) = ramp_grid(8);
+        let (west, east) = cell_centres(&spec);
+        let slot = spec.cell_index(west.x, west.y);
+        let read = blend_corners(&spec, &values, west.lerp(east, 0.5), slot).expect("a wet grid");
+        assert!(
+            (read - 0.5).abs() < 1.0e-5,
+            "halfway between 0 and 1 reads a half: {read}"
+        );
+    }
+
+    #[test]
+    fn a_dry_neighbour_does_not_drag_the_read() {
+        let (spec, mut values) = ramp_grid(8);
+        values[1] = f32::NAN;
+        let (west, east) = cell_centres(&spec);
+        let slot = spec.cell_index(west.x, west.y);
+        let read = blend_corners(&spec, &values, west.lerp(east, 0.5), slot)
+            .expect("the cell itself is wet");
+        assert_eq!(read, 0.0, "a dry corner falls back to the cell's own level");
+    }
+
+    #[test]
+    fn a_dry_cell_reads_nothing() {
+        let (spec, mut values) = ramp_grid(8);
+        values[0] = f32::NAN;
+        let at = spec.bounds_min + Vec2::splat(0.5) * spec.cell;
+        assert!(blend_corners(&spec, &values, at, 0).is_none());
+    }
+
     #[test]
     fn the_pits_cut_the_lake_beds_out_of_the_steps() {
         let staircase = Staircase::terrace();
@@ -1565,7 +1684,7 @@ mod tests {
 
     #[test]
     fn the_river_ribbon_holds_water_across_the_terrace() {
-        let (_, bodies, field) = world();
+        let (staircase, bodies, field) = world();
         let on_course = Vec2::new(116.0, 0.0);
         assert_eq!(
             bodies.body_at(on_course).map(|b| b.kind),
@@ -1575,7 +1694,7 @@ mod tests {
             .surface_at(on_course.x, on_course.y)
             .expect("the river floats");
         assert!((surface - RIVER_LEVEL).abs() < 1.0e-4);
-        let query = field.water_query(&demo_sea(), &BakedSwell::default(), 0.0);
+        let query = field.water_query(&demo_sea(), staircase.clone(), &BakedSwell::default(), 0.0);
         let sample = query.sample(on_course).expect("the river is water");
         assert!(
             sample.velocity.length() > 0.5,
@@ -1586,13 +1705,13 @@ mod tests {
 
     #[test]
     fn the_hull_rides_the_swells_not_a_flat_sea() {
-        let (_, _, field) = world();
+        let (staircase, _, field) = world();
         let sea = demo_sea();
         let baked = BakedSwell::default();
         let at = Vec2::new(200.0, 0.0);
         let readings: Vec<(f32, f32, f32)> = (0..12)
             .map(|hour| {
-                let query = field.water_query(&sea, &baked, hour as f32);
+                let query = field.water_query(&sea, staircase.clone(), &baked, hour as f32);
                 let stern = query.sample(at).expect("open sea");
                 let bow = query.sample(at + Vec2::Y * HULL_LENGTH).expect("open sea");
                 (
@@ -1620,6 +1739,64 @@ mod tests {
     }
 
     #[test]
+    fn the_open_sea_query_matches_the_rendered_sea_surface() {
+        let (staircase, _, field) = world();
+        let sea = demo_sea();
+        let baked = BakedSwell::default();
+        for at in [
+            Vec2::new(200.0, 0.0),
+            Vec2::new(-200.0, 0.0),
+            Vec2::new(0.0, 250.0),
+        ] {
+            for hour in 0..4 {
+                let time = hour as f32;
+                let sampled = field
+                    .water_query(&sea, staircase.clone(), &baked, time)
+                    .sample(at)
+                    .expect("open sea");
+                let rendered = sea.shore_surface_height_at(&staircase, at.x, at.y, time);
+                assert!(
+                    (sampled.surface - rendered).abs() < 1.0e-3,
+                    "{at} at {time}s: the query reads {} but the sea renders {rendered}",
+                    sampled.surface
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_coastal_swash_reaches_the_query() {
+        let (staircase, _, field) = world();
+        let baked = BakedSwell::default();
+        let surf = Vec2::new(-200.0, 0.0);
+        let coasted = demo_sea();
+        let beachless = SeaState {
+            coast_enabled: false,
+            ..demo_sea()
+        };
+        let readings: Vec<(f32, f32)> = (0..8)
+            .map(|hour| {
+                let time = hour as f32;
+                let with = field
+                    .water_query(&coasted, staircase.clone(), &baked, time)
+                    .sample(surf)
+                    .expect("the surf is water");
+                let without = field
+                    .water_query(&beachless, staircase.clone(), &baked, time)
+                    .sample(surf)
+                    .expect("the surf is water");
+                (with.surface, without.surface)
+            })
+            .collect();
+        assert!(
+            readings
+                .iter()
+                .any(|(with, without)| (with - without).abs() > 0.01),
+            "the swash a hull rides must be the swash the coast draws: {readings:?}"
+        );
+    }
+
+    #[test]
     fn the_ocean_gives_way_where_the_other_bodies_are() {
         let (_, bodies, _) = world();
         for at in [
@@ -1643,7 +1820,7 @@ mod tests {
     #[test]
     fn an_inland_sample_reports_its_own_body_and_depth() {
         let (staircase, _, field) = world();
-        let query = field.water_query(&demo_sea(), &BakedSwell::default(), 0.0);
+        let query = field.water_query(&demo_sea(), staircase.clone(), &BakedSwell::default(), 0.0);
         let lake = Vec2::ZERO;
         let sample = query.sample(lake).expect("the crown lake is water");
         assert_eq!(sample.body, WaterBodyId(1));
@@ -1860,9 +2037,10 @@ mod tests {
 
     #[test]
     fn diving_the_camera_under_the_sea_turns_on_the_post_process() {
-        let (_, bodies, field) = world();
+        let (staircase, bodies, field) = world();
         let mut app = App::new();
         app.add_plugins(MinimalPlugins)
+            .insert_resource(staircase)
             .insert_resource(bodies)
             .insert_resource(field)
             .insert_resource(demo_sea())
@@ -1918,9 +2096,10 @@ mod tests {
 
     #[test]
     fn the_wet_lens_dries_two_seconds_after_emergence() {
-        let (_, bodies, field) = world();
+        let (staircase, bodies, field) = world();
         let mut app = App::new();
         app.add_plugins(MinimalPlugins)
+            .insert_resource(staircase)
             .insert_resource(bodies)
             .insert_resource(field)
             .insert_resource(demo_sea())
