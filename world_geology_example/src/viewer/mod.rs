@@ -482,13 +482,19 @@ fn keep_camera_above_ground(
     }
 }
 
-fn draw_block_bounds(modes: Res<DebugModes>, streamer: Res<VoxelStreamer>, mut gizmos: Gizmos) {
+fn draw_block_bounds(
+    modes: Res<DebugModes>,
+    viewer: Res<GeologyViewer>,
+    streamer: Res<VoxelStreamer>,
+    mut gizmos: Gizmos,
+) {
     if !modes.block_bounds {
         return;
     }
+    let origin = viewer.render_origin.as_vec3();
     for key in &streamer.desired {
         let aabb = key_aabb(*key);
-        let mut transform = Transform::from_translation(Vec3::from(aabb.center));
+        let mut transform = Transform::from_translation(Vec3::from(aabb.center) - origin);
         transform.scale = (aabb.half_extents * 2.0).into();
         gizmos.cube(transform, Color::srgba(1.0, 0.0, 1.0, 0.4));
     }
@@ -542,7 +548,7 @@ fn update_hud(
         "fps {fps:.0}{}   speed {:.0} m/s\naltitude {:.0} m\nvoxel pool {} occupied   {} free   empty {} (hits {})\nqueued {}   dispatched {}   drawn {}   skipped {}   evictions {}",
         pace_note(&pace),
         camera.walk_speed,
-        viewer.position.y,
+        viewer.world_position.y,
         streamer.pool.occupied_slots(),
         streamer.pool.free_slots(),
         streamer.pool.empty_cache_len(),
