@@ -17,8 +17,9 @@ use bevy_shader_kit::shader_override::install_shader_override;
 use world_geology::marching_cubes::{
     BUILD_COLUMNS_SHADER_PATH, BUILD_DENSITIES_SHADER_PATH, BUILD_LANDMASS_SHADER_PATH,
     COLLISION_SHADER_PATH, CollisionProbeQueue, CollisionReply,
-    CollisionRequest, MC_CELLS_SHADER_PATH, MC_INDICES_SHADER_PATH, MC_PREP_INDIRECT_SHADER_PATH,
-    MC_VERTICES_SHADER_PATH, VoxelBuildQueue, VoxelShaders,
+    CollisionRequest, MEGA_INDEX_BYTES, MEGA_VERTEX_BYTES, MC_CELLS_SHADER_PATH,
+    MC_INDICES_SHADER_PATH, MC_PREP_INDIRECT_SHADER_PATH, MC_VERTICES_SHADER_PATH,
+    VoxelBuildHealth, VoxelBuildQueue, VoxelShaders,
 };
 use world_geology::GeologyConfig;
 use world_geology::streaming::GeologyStreamConfig;
@@ -167,6 +168,7 @@ impl Plugin for ViewerPlugin {
             .init_resource::<DensityHotReload>()
             .init_resource::<GroundProbe>()
             .init_resource::<RenderPace>()
+            .init_resource::<ArenaLog>()
             .init_resource::<WinitSettings>()
             .add_systems(Startup, spawn_hud)
             .add_systems(
@@ -191,7 +193,7 @@ impl Plugin for ViewerPlugin {
                     draw_block_bounds,
                 ),
             )
-            .add_systems(Update, (update_hud, gate_rendering));
+            .add_systems(Update, (update_hud, log_arena, gate_rendering));
     }
 }
 
@@ -555,6 +557,49 @@ fn spawn_hud(mut commands: Commands) {
         .add_child(text);
 }
 
+fn mebibytes(bytes: u64) -> f32 {
+    bytes as f32 / (1024.0 * 1024.0)
+}
+
+#[derive(Resource, Default)]
+struct ArenaLog {
+    next_at: f32,
+    last: VoxelBuildHealth,
+}
+
+fn log_arena(clock: Res<Time>, queue: Res<VoxelBuildQueue>, mut log: ResMut<ArenaLog>) {
+    let health = queue.health();
+    if clock.elapsed_secs() < log.next_at {
+        return;
+    }
+    log.next_at = clock.elapsed_secs() + 1.0;
+    let last = log.last;
+    if last.resident == health.resident
+        && last.vertex_bytes == health.vertex_bytes
+        && last.index_bytes == health.index_bytes
+        && last.build_slots == health.build_slots
+        && last.stalled == health.stalled
+        && last.drawn == health.drawn
+    {
+        return;
+    }
+    log.last = health;
+    info!(
+        "arena {} meshes   verts {:.1}/{} MiB   indices {:.1}/{} MiB   build slots {} busy   stalled {}   drawn {} skipped {}   pipelines {} views {}",
+        health.resident,
+        mebibytes(health.vertex_bytes),
+        mebibytes(MEGA_VERTEX_BYTES),
+        mebibytes(health.index_bytes),
+        mebibytes(MEGA_INDEX_BYTES),
+        health.build_slots,
+        health.stalled,
+        health.drawn,
+        health.skipped,
+        health.pipelines_ready,
+        health.views_ready,
+    );
+}
+
 fn update_hud(
     diagnostics: Res<DiagnosticsStore>,
     streamer: Res<VoxelStreamer>,
@@ -574,7 +619,7 @@ fn update_hud(
         .and_then(|d| d.smoothed())
         .unwrap_or(0.0);
     let rendered = format!(
-        "fps {fps:.0}{}   speed {:.0} m/s\naltitude {:.0} m\nvoxel pool {} occupied   {} free   empty {} (hits {})\nqueued {}   dispatched {}   drawn {}   skipped {}   evictions {}\nbuild pipelines {} {}   views {}   in flight {}",
+        "fps {fps:.0}{}   speed {:.0} m/s\naltitude {:.0} m\nvoxel pool {} occupied   {} free   empty {} (hits {})\nqueued {}   dispatched {}   drawn {}   skipped {}   evictions {}\nbuild pipelines {} {}   views {}   in flight {}\narena {} meshes   verts {:.1}/{:.1} MiB   indices {:.1}/{:.1} MiB   build slots {} busy   stalled {}",
         pace_note(&pace),
         camera.walk_speed,
         viewer.world_position.y,
@@ -591,6 +636,13 @@ fn update_hud(
         health.blocked_pipeline,
         health.views_ready,
         health.in_flight,
+        health.resident,
+        mebibytes(health.vertex_bytes),
+        mebibytes(MEGA_VERTEX_BYTES),
+        mebibytes(health.index_bytes),
+        mebibytes(MEGA_INDEX_BYTES),
+        health.build_slots,
+        health.stalled,
     );
     let rendered = format!("{rendered}{}", mode_line(&modes));
     let rendered = if modes.ground_collision {
