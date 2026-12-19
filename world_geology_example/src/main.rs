@@ -7,14 +7,15 @@ use bevy_shader_kit::ShaderKitPlugin;
 use world_geology::GeologyConfig;
 use world_geology::WorldGeologyPlugin;
 use world_geology::streaming::GeologyStreamAnchor;
+use world_geology::streaming::GeologyStreamConfig;
 
 mod viewer;
 #[cfg(test)]
 mod wesl_probe;
 
 use viewer::{
-    FlyCamera, HORIZON_COLOR, SUN_ILLUMINANCE, SUNLIGHT_DIRECTION, ViewerPlugin, horizon_haze,
-    open_air_y, sky::sky_box, sky::sky_cubemap, sky_ambient,
+    FlyCamera, HORIZON_COLOR, SUN_ILLUMINANCE, SUNLIGHT_DIRECTION, ViewerPlugin, far_plane,
+    horizon_haze, open_air_y, sky::sky_box, sky::sky_cubemap, sky_ambient,
 };
 
 fn main() {
@@ -43,17 +44,18 @@ fn spawn_scene(
     mut commands: Commands,
     mut images: ResMut<Assets<Image>>,
     config: Res<GeologyConfig>,
+    stream: Res<GeologyStreamConfig>,
 ) {
     let horizon = images.add(sky_cubemap());
     let open_air = open_air_y(&config);
     commands.spawn((
         Name::new("FlyCamera"),
         Camera3d::default(),
-        horizon_haze(),
+        horizon_haze(&stream),
         sky_box(horizon),
         Tonemapping::AcesFitted,
         Projection::Perspective(PerspectiveProjection {
-            far: 2000.0,
+            far: far_plane(&stream),
             ..default()
         }),
         FlyCamera,

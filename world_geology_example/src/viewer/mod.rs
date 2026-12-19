@@ -21,6 +21,7 @@ use world_geology::marching_cubes::{
     MC_VERTICES_SHADER_PATH, VoxelBuildQueue, VoxelShaders,
 };
 use world_geology::GeologyConfig;
+use world_geology::streaming::GeologyStreamConfig;
 use world_geology::streaming::GeologyViewer;
 use world_geology::streaming::voxel::{VoxelStreamer, key_aabb};
 
@@ -113,8 +114,9 @@ pub fn open_air_y(config: &GeologyConfig) -> f32 {
 }
 
 pub const HORIZON_COLOR: Color = Color::srgb(0.50, 0.64, 0.82);
-pub const HAZE_START_METRES: f32 = 200.0;
-pub const HAZE_END_METRES: f32 = 300.0;
+pub const HAZE_TRANSMITTANCE_AT_FADE: f32 = 0.15;
+pub const HAZE_CLEAR_METRES: f32 = 32.0;
+pub const FAR_OVER_REACH: f32 = 4.0;
 pub const SUNLIGHT_DIRECTION: Vec3 = Vec3::new(0.35, -0.6, -0.25);
 pub const SUN_ILLUMINANCE: f32 = 9500.0;
 pub const SKY_AMBIENT_ILLUMINANCE: f32 = 1200.0;
@@ -128,16 +130,28 @@ pub fn sky_ambient() -> GlobalAmbientLight {
     }
 }
 
-pub fn horizon_haze() -> DistanceFog {
+pub fn haze_density(fade_inner: f32) -> f32 {
+    (-HAZE_TRANSMITTANCE_AT_FADE.ln()).sqrt() / fade_inner
+}
+
+pub fn haze_transmittance(density: f32, metres: f32) -> f32 {
+    let optical_depth = density * metres;
+    (-(optical_depth * optical_depth)).exp()
+}
+
+pub fn horizon_haze(stream: &GeologyStreamConfig) -> DistanceFog {
     DistanceFog {
         color: HORIZON_COLOR,
         directional_light_color: Color::srgba(1.0, 0.95, 0.85, 0.5),
         directional_light_exponent: 30.0,
-        falloff: FogFalloff::Linear {
-            start: HAZE_START_METRES,
-            end: HAZE_END_METRES,
+        falloff: FogFalloff::ExponentialSquared {
+            density: haze_density(stream.fade_inner),
         },
     }
+}
+
+pub fn far_plane(stream: &GeologyStreamConfig) -> f32 {
+    stream.radius * FAR_OVER_REACH
 }
 
 pub struct ViewerPlugin;
@@ -842,7 +856,7 @@ mod tests {
 
     #[test]
     fn the_haze_fades_into_the_sky_it_shares() {
-        let fog = horizon_haze();
+        let fog = horizon_haze(&GeologyStreamConfig::default());
         assert_eq!(
             fog.color.to_srgba().to_hex(),
             HORIZON_COLOR.to_srgba().to_hex(),
@@ -851,24 +865,40 @@ mod tests {
     }
 
     #[test]
-    fn the_haze_is_opaque_before_blocks_stop_streaming() {
+    fn the_haze_buries_the_far_edge_of_the_clipmap() {
         let stream = GeologyStreamConfig::default();
-        let FogFalloff::Linear { start, end } = horizon_haze().falloff else {
-            panic!("the viewer must haze linearly to match the streaming edge exactly");
+        let FogFalloff::ExponentialSquared { density } = horizon_haze(&stream).falloff else {
+            panic!("a linear haze cannot follow a clipmap whose reach is a resource");
         };
         assert!(
-            end >= stream.radius,
-            "blocks vanish at {} m while the haze is still thin",
-            stream.radius
+            haze_transmittance(density, stream.radius) <= 0.1,
+            "blocks vanish at {} m with only {:.0}% of the haze laid over them",
+            stream.radius,
+            100.0 * (1.0 - haze_transmittance(density, stream.radius))
         );
+    }
+
+    #[test]
+    fn the_haze_leaves_the_ground_the_camera_flies_over_alone() {
+        let stream = GeologyStreamConfig::default();
+        let FogFalloff::ExponentialSquared { density } = horizon_haze(&stream).falloff else {
+            panic!("a linear haze cannot follow a clipmap whose reach is a resource");
+        };
         assert!(
-            end <= stream.radius + BLOCK_METRES,
-            "haze closing after {} m leaves the stream edge in clear air",
-            stream.radius + BLOCK_METRES
+            haze_transmittance(density, HAZE_CLEAR_METRES) >= 0.99,
+            "rock at {} m reads {:.0}% washed out",
+            HAZE_CLEAR_METRES,
+            100.0 * (1.0 - haze_transmittance(density, HAZE_CLEAR_METRES))
         );
+    }
+
+    #[test]
+    fn the_far_plane_clears_the_whole_clipmap() {
+        let stream = GeologyStreamConfig::default();
         assert!(
-            start >= 2.0 * BLOCK_METRES,
-            "the ground the camera flies over must stay clear of haze"
+            far_plane(&stream) >= stream.radius + BLOCK_METRES,
+            "a far plane at {} m clips blocks the streamer still intends to draw",
+            far_plane(&stream)
         );
     }
 
@@ -895,12 +925,14 @@ mod tests {
     }
 
     #[test]
-    fn the_far_dither_only_punctures_opaque_haze() {
+    fn the_far_dither_only_punctures_thick_haze() {
         let stream = GeologyStreamConfig::default();
+        let density = haze_density(stream.fade_inner);
         assert!(
-            stream.fade_inner >= HAZE_END_METRES,
-            "a dither starting at {} m punches holes in terrain still short of opaque haze",
-            stream.fade_inner
+            haze_transmittance(density, stream.fade_inner) <= 0.5,
+            "a dither starting at {} m punches holes in terrain only {:.0}% hazed",
+            stream.fade_inner,
+            100.0 * (1.0 - haze_transmittance(density, stream.fade_inner))
         );
     }
 
