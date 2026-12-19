@@ -1354,7 +1354,13 @@ fn drive_underwater_post(
     settings.swells = sea.effective_swells();
     settings.shaft_steps = quality
         .as_deref()
-        .map(|quality| quality.shaft_steps as f32)
+        .map(|quality| {
+            if quality.volumetric_underwater {
+                quality.shaft_steps as f32
+            } else {
+                0.0
+            }
+        })
         .unwrap_or(settings.shaft_steps);
     settings.terrain_field = WorldField::default();
     if let (Some(surface), Some(materials)) = (surface.as_deref(), materials.as_deref()) {
@@ -1540,6 +1546,10 @@ fn main() {
     app.add_plugins(ShaderKitPlugin)
         .add_plugins(WaterKitPlugin)
         .add_plugins(WaterPlugin)
+        .insert_resource(WaterQualityConfig {
+            volumetric_underwater: true,
+            ..default()
+        })
         .add_plugins(BoatPlugin)
         .add_plugins(DemoPlugin)
         .add_plugins(FreeCameraPlugin)
@@ -2273,7 +2283,6 @@ mod tests {
             .insert_resource(demo_sea())
             .insert_resource(WaterSurface {
                 material: sea_material.clone(),
-                ring_materials: vec![],
             })
             .insert_resource(water)
             .add_systems(Update, sync_body_surfaces);
@@ -2373,7 +2382,6 @@ mod tests {
             .insert_resource(demo_sea())
             .insert_resource(WaterSurface {
                 material: sea_material.clone(),
-                ring_materials: vec![],
             })
             .insert_resource(water)
             .add_systems(Update, sync_body_surfaces);
