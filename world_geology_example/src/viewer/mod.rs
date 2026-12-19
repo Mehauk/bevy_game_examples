@@ -15,10 +15,12 @@ use bevy::winit::{UpdateMode, WinitSettings};
 use bevy_shader_kit::shader_override::install_shader_override;
 
 use world_geology::marching_cubes::{
-    BUILD_DENSITIES_SHADER_PATH, COLLISION_SHADER_PATH, CollisionProbeQueue, CollisionReply,
+    BUILD_COLUMNS_SHADER_PATH, BUILD_DENSITIES_SHADER_PATH, BUILD_LANDMASS_SHADER_PATH,
+    COLLISION_SHADER_PATH, CollisionProbeQueue, CollisionReply,
     CollisionRequest, MC_CELLS_SHADER_PATH, MC_INDICES_SHADER_PATH, MC_PREP_INDIRECT_SHADER_PATH,
     MC_VERTICES_SHADER_PATH, VoxelBuildQueue, VoxelShaders,
 };
+use world_geology::GeologyConfig;
 use world_geology::streaming::GeologyViewer;
 use world_geology::streaming::voxel::{VoxelStreamer, key_aabb};
 
@@ -70,14 +72,16 @@ const SHADER_ASSET_ROOT: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/../../modules/world_geology/src");
 const EMBEDDED_PREFIX: &str = "embedded://world_geology/";
 const DENSITY_LIBRARY_SHADER: &str = "embedded://world_geology/shaders/voxel/density.wesl";
+const LANDMASS_LIBRARY_SHADER: &str = "embedded://world_geology/shaders/voxel/landmass.wesl";
 const AO_LIBRARY_SHADER: &str = "embedded://world_geology/shaders/voxel/ao.wesl";
 const COLLISION_LIBRARY_SHADER: &str = "embedded://world_geology/shaders/voxel/collision.wesl";
 const TRIPLANAR_LIBRARY_SHADER: &str = "embedded://world_geology/shaders/shading/triplanar.wesl";
 const GEOLOGY_SHADE_LIBRARY_SHADER: &str =
     "embedded://world_geology/shaders/shading/geology_shade.wesl";
 
-const HOT_LIBRARIES: [&str; 5] = [
+const HOT_LIBRARIES: [&str; 6] = [
     DENSITY_LIBRARY_SHADER,
+    LANDMASS_LIBRARY_SHADER,
     AO_LIBRARY_SHADER,
     COLLISION_LIBRARY_SHADER,
     TRIPLANAR_LIBRARY_SHADER,
@@ -97,11 +101,16 @@ const EYE_HEIGHT: f32 = 3.0;
 const GROUND_REACH: f32 = 64.0;
 const PUSHED_TAG_BASE: u32 = 1024;
 
-const TELEPORT_POINTS: [Vec3; 3] = [
-    Vec3::new(0.0, 120.0, 0.0),
-    Vec3::new(-320.0, 120.0, 160.0),
-    Vec3::new(240.0, 120.0, -480.0),
+const TELEPORT_ANCHORS: [Vec2; 3] = [
+    Vec2::new(0.0, 0.0),
+    Vec2::new(-320.0, 160.0),
+    Vec2::new(240.0, -480.0),
 ];
+const OPEN_AIR_SLACK: f32 = 24.0;
+
+pub fn open_air_y(config: &GeologyConfig) -> f32 {
+    config.stream_ceiling() + OPEN_AIR_SLACK
+}
 
 pub const HORIZON_COLOR: Color = Color::srgb(0.50, 0.64, 0.82);
 pub const HAZE_START_METRES: f32 = 200.0;
@@ -248,6 +257,7 @@ fn toggle_uncapped(
 
 fn teleport(
     keys: Res<ButtonInput<KeyCode>>,
+    config: Res<GeologyConfig>,
     mut cameras: Query<&mut Transform, With<FlyCamera>>,
 ) {
     let targets = [
@@ -259,8 +269,9 @@ fn teleport(
         if !keys.just_pressed(key) {
             continue;
         }
+        let anchor = TELEPORT_ANCHORS[index];
         for mut transform in &mut cameras {
-            transform.translation = TELEPORT_POINTS[index];
+            transform.translation = Vec3::new(anchor.x, open_air_y(&config), anchor.y);
         }
     }
 }
@@ -381,6 +392,8 @@ fn reload_density_shaders(
     for embedded in HOT_LIBRARIES {
         reload_in_place(&assets, &mut shaders, embedded, &mut missing);
     }
+    let landmass = override_from_disk(&mut shaders, BUILD_LANDMASS_SHADER_PATH, &mut missing);
+    let columns = override_from_disk(&mut shaders, BUILD_COLUMNS_SHADER_PATH, &mut missing);
     let density = override_from_disk(&mut shaders, BUILD_DENSITIES_SHADER_PATH, &mut missing);
     let cells = override_from_disk(&mut shaders, MC_CELLS_SHADER_PATH, &mut missing);
     let prep = override_from_disk(&mut shaders, MC_PREP_INDIRECT_SHADER_PATH, &mut missing);
@@ -391,14 +404,16 @@ fn reload_density_shaders(
         status.message = format!("F9 could not read {}", missing.join(", "));
         return;
     }
-    let (Some(density), Some(cells), Some(prep), Some(vertices), Some(indices)) =
-        (density, cells, prep, vertices, indices)
+    let (Some(landmass), Some(columns), Some(density), Some(cells), Some(prep)) =
+        (landmass, columns, density, cells, prep)
     else {
         return;
     };
-    let Some(collision) = collision else {
+    let (Some(vertices), Some(indices), Some(collision)) = (vertices, indices, collision) else {
         return;
     };
+    voxel.landmass = landmass;
+    voxel.columns = columns;
     voxel.density = density;
     voxel.cells = cells;
     voxel.prep = prep;
@@ -545,7 +560,7 @@ fn update_hud(
         .and_then(|d| d.smoothed())
         .unwrap_or(0.0);
     let rendered = format!(
-        "fps {fps:.0}{}   speed {:.0} m/s\naltitude {:.0} m\nvoxel pool {} occupied   {} free   empty {} (hits {})\nqueued {}   dispatched {}   drawn {}   skipped {}   evictions {}",
+        "fps {fps:.0}{}   speed {:.0} m/s\naltitude {:.0} m\nvoxel pool {} occupied   {} free   empty {} (hits {})\nqueued {}   dispatched {}   drawn {}   skipped {}   evictions {}\nbuild pipelines {} {}   views {}   in flight {}",
         pace_note(&pace),
         camera.walk_speed,
         viewer.world_position.y,
@@ -558,6 +573,10 @@ fn update_hud(
         health.drawn,
         health.skipped,
         streamer.pool.evictions(),
+        health.pipelines_ready,
+        health.blocked_pipeline,
+        health.views_ready,
+        health.in_flight,
     );
     let rendered = format!("{rendered}{}", mode_line(&modes));
     let rendered = if modes.ground_collision {
@@ -609,12 +628,15 @@ fn mode_line(modes: &DebugModes) -> String {
 mod tests {
     use super::*;
 
-    const HOT_RELOADED: [&str; 11] = [
+    const HOT_RELOADED: [&str; 14] = [
         DENSITY_LIBRARY_SHADER,
+        LANDMASS_LIBRARY_SHADER,
         AO_LIBRARY_SHADER,
         COLLISION_LIBRARY_SHADER,
         TRIPLANAR_LIBRARY_SHADER,
         GEOLOGY_SHADE_LIBRARY_SHADER,
+        BUILD_COLUMNS_SHADER_PATH,
+        BUILD_LANDMASS_SHADER_PATH,
         BUILD_DENSITIES_SHADER_PATH,
         MC_CELLS_SHADER_PATH,
         MC_PREP_INDIRECT_SHADER_PATH,
@@ -784,18 +806,21 @@ mod tests {
 
     #[test]
     fn the_teleport_points_start_in_open_air() {
-        let config = world_geology::GeologyConfig::default();
-        for point in TELEPORT_POINTS {
-            assert!(
-                point.y > config.stream_ceiling(),
-                "{point:?} would drop the camera into the rock"
-            );
-        }
+        let config = GeologyConfig::default();
+        let params = &config.params;
+        let crest = params.surface_level + PLATEAU_Y + relief_envelope(1.0, params);
+        assert!(
+            open_air_y(&config) > crest,
+            "the camera would spawn inside the tallest landform the relief can build, \
+             whose top is {crest}"
+        );
     }
 
     #[test]
     fn pressing_a_teleport_key_moves_the_camera() {
+        let config = GeologyConfig::default();
         let mut app = App::new();
+        app.insert_resource(config.clone());
         app.world_mut()
             .spawn((FlyCamera, Transform::from_xyz(0.0, 5.0, 0.0)));
         app.init_resource::<ButtonInput<KeyCode>>();
@@ -807,11 +832,11 @@ mod tests {
         let mut placed = app.world_mut().query_filtered::<&Transform, With<FlyCamera>>();
         assert_eq!(
             placed.single(app.world()).expect("one camera").translation,
-            TELEPORT_POINTS[1]
+            Vec3::new(-320.0, open_air_y(&config), 160.0)
         );
     }
 
-    use world_geology::marching_cubes::BLOCK_METRES;
+    use world_geology::marching_cubes::{BLOCK_METRES, PLATEAU_Y, relief_envelope};
     use world_geology::streaming::GeologyStreamConfig;
     use crate::wesl_probe::VOXEL_RENDER;
 

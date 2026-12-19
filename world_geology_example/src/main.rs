@@ -4,6 +4,7 @@ use bevy::{
     camera_controller::free_camera::FreeCamera, core_pipeline::tonemapping::Tonemapping, prelude::*,
 };
 use bevy_shader_kit::ShaderKitPlugin;
+use world_geology::GeologyConfig;
 use world_geology::WorldGeologyPlugin;
 use world_geology::streaming::GeologyStreamAnchor;
 
@@ -13,7 +14,7 @@ mod wesl_probe;
 
 use viewer::{
     FlyCamera, HORIZON_COLOR, SUN_ILLUMINANCE, SUNLIGHT_DIRECTION, ViewerPlugin, horizon_haze,
-    sky::sky_box, sky::sky_cubemap, sky_ambient,
+    open_air_y, sky::sky_box, sky::sky_cubemap, sky_ambient,
 };
 
 fn main() {
@@ -38,8 +39,13 @@ fn asset_root() -> String {
     absolute.display().to_string().replace('\\', "/")
 }
 
-fn spawn_scene(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
+fn spawn_scene(
+    mut commands: Commands,
+    mut images: ResMut<Assets<Image>>,
+    config: Res<GeologyConfig>,
+) {
     let horizon = images.add(sky_cubemap());
+    let open_air = open_air_y(&config);
     commands.spawn((
         Name::new("FlyCamera"),
         Camera3d::default(),
@@ -57,7 +63,7 @@ fn spawn_scene(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
             run_speed: 240.0,
             ..default()
         },
-        Transform::from_xyz(0.0, 120.0, 120.0).looking_at(Vec3::new(0.0, 0.0, 0.0), Vec3::Y),
+        Transform::from_xyz(0.0, open_air, 120.0).looking_at(Vec3::new(0.0, 0.0, 0.0), Vec3::Y),
     ));
 
     commands.spawn((
