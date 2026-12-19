@@ -45,8 +45,10 @@ use world_water::{
 };
 
 use crate::boat::{Boat, BoatPlugin, HULL_LENGTH};
+use crate::rocks::{RockField, bake_rock_field, place_rocks, spawn_rock_props, wet_rock_models};
 
 mod boat;
+mod rocks;
 
 pub const WORLD_HALF: f32 = 300.0;
 pub const FIELD_CELLS: u32 = 512;
@@ -708,16 +710,21 @@ impl Plugin for DemoPlugin {
                 Vec2::splat(2.0 * WORLD_HALF),
             ),
         );
+        let river = RiverRoute(route);
+        let rocks = place_rocks(&staircase, &river);
+        let obstacles = bake_rock_field(&rocks);
         app.insert_resource(sea)
             .insert_resource(staircase)
             .insert_resource(bodies)
             .insert_resource(field)
             .insert_resource(baked)
             .insert_resource(coastal)
-            .insert_resource(RiverRoute(route))
+            .insert_resource(river)
+            .insert_resource(RockField(rocks))
+            .insert_resource(obstacles)
             .insert_resource(DemoWaterQuery::default())
             .init_resource::<SkyIbIBake>()
-            .add_systems(Startup, spawn_terrain)
+            .add_systems(Startup, (spawn_terrain, spawn_rock_props))
             .add_systems(PreUpdate, spawn_body_surfaces)
             .add_systems(
                 Update,
@@ -726,6 +733,7 @@ impl Plugin for DemoPlugin {
                     upload_fields,
                     rebake_coastal_on_tide,
                     sync_terrain_wetness,
+                    wet_rock_models,
                     sync_body_surfaces,
                     sync_sky_sun,
                     drive_viewer,
@@ -1527,8 +1535,9 @@ fn main() {
         ..default()
     };
     let mut app = App::new();
-    app.add_plugins(DefaultPlugins.set(asset_plugin))
-        .add_plugins(ShaderKitPlugin)
+    app.add_plugins(DefaultPlugins.set(asset_plugin));
+    embedded_asset!(app, "shaders/wet_sand.wesl");
+    app.add_plugins(ShaderKitPlugin)
         .add_plugins(WaterKitPlugin)
         .add_plugins(WaterPlugin)
         .add_plugins(BoatPlugin)
@@ -1542,7 +1551,6 @@ fn main() {
             ..default()
         })
         .add_plugins(brp_extras_plugin());
-    embedded_asset!(app, "shaders/wet_sand.wesl");
     register_scene_types(&mut app);
     app.add_systems(Startup, spawn_view);
     app.run();
@@ -1646,7 +1654,8 @@ fn spawn_view(
 mod tests {
     use super::*;
     use bevy::time::TimeUpdateStrategy;
-    use crate::boat::patrol_circuit;
+    use crate::boat::{HULL_BEAM, patrol_circuit};
+    use crate::rocks::RockSeat;
     use world_water::{
         BodyOverrideChannels, FftWaterParams, RippleSet, SwellSet, SwellWave, WakeSet,
         WaterMaterialExt, WaterParams, WaveSpectrumWeights,
@@ -1763,6 +1772,118 @@ mod tests {
                 "the patrol circuit runs aground at ({}, {})",
                 at.x,
                 at.z
+            );
+        }
+    }
+
+    fn rock_world() -> (Staircase, RiverRoute) {
+        let route = SampledSpline::from_spec(&SplineSpec::new(river_knots()))
+            .expect("the river spline has enough knots to compile");
+        (
+            Staircase::terrace().with_river(&route, river_plunge()),
+            RiverRoute(route),
+        )
+    }
+
+    #[test]
+    fn no_rock_crowds_the_patrol_circuit() {
+        let (staircase, river) = rock_world();
+        let rocks = place_rocks(&staircase, &river);
+        let route = patrol_circuit();
+        let lap = route.total_length();
+        for step in 0..360 {
+            let at = route
+                .sample_at_distance(step as f32 * lap / 360.0)
+                .position
+                .xz();
+            for rock in &rocks {
+                let clearance = rock.footprint(at);
+                assert!(
+                    clearance > HULL_BEAM * 2.0,
+                    "the {} at ({}, {}) crowds the patrol circuit at ({}, {}): {} m clear",
+                    rock.asset.path,
+                    rock.center.x,
+                    rock.center.z,
+                    at.x,
+                    at.y,
+                    clearance
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_rock_breaks_the_surface_it_sits_in() {
+        let (staircase, river) = rock_world();
+        for rock in place_rocks(&staircase, &river) {
+            if matches!(rock.seat, RockSeat::Embedded(_)) {
+                continue;
+            }
+            assert!(
+                rock.crown() > rock.still_level,
+                "the {} at ({}, {}) drowns: crown {} under water at {}",
+                rock.asset.path,
+                rock.center.x,
+                rock.center.z,
+                rock.crown(),
+                rock.still_level
+            );
+        }
+    }
+
+    #[test]
+    fn the_coast_cluster_straddles_the_east_shoreline() {
+        let (staircase, river) = rock_world();
+        let coast: Vec<_> = place_rocks(&staircase, &river)
+            .into_iter()
+            .filter(|rock| rock.center.x > 135.0 && rock.center.x < 200.0)
+            .collect();
+        assert!(coast.len() >= 6, "the east coast carries a cluster");
+        assert!(
+            coast.iter().all(|rock| rock.center.z.abs() <= 110.0),
+            "the cluster stays inside the surveyed shore band"
+        );
+        assert!(
+            coast
+                .iter()
+                .all(|rock| rock.center.y > -1.5 && rock.center.y < 1.5),
+            "the cluster sits half-submerged: {:?}",
+            coast
+                .iter()
+                .map(|rock| (rock.center.x, rock.center.y))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn the_sea_stacks_stand_outside_the_boat_path() {
+        let (staircase, river) = rock_world();
+        let stacks: Vec<_> = place_rocks(&staircase, &river)
+            .into_iter()
+            .filter(|rock| rock.center.x >= 205.0)
+            .collect();
+        assert!(stacks.len() >= 2, "sea stacks rise beyond the circuit");
+        assert!(
+            stacks
+                .iter()
+                .all(|rock| rock.center.x <= 235.0 && rock.center.z.abs() <= 80.0),
+            "the stacks stay in the surveyed bay"
+        );
+    }
+
+    #[test]
+    fn the_obstacle_field_covers_every_rock() {
+        let (staircase, river) = rock_world();
+        let rocks = place_rocks(&staircase, &river);
+        let field = bake_rock_field(&rocks);
+        for rock in &rocks {
+            let read = field.sample_at(vec2(rock.center.x, rock.center.z));
+            assert!(
+                read.distance < 0.0,
+                "the {} at ({}, {}) is missing from the obstacle map",
+                rock.asset.path,
+                rock.center.x,
+                rock.center.z
             );
         }
     }
