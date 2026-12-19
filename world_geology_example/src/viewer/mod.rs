@@ -105,8 +105,8 @@ const PUSHED_TAG_BASE: u32 = 1024;
 
 const TELEPORT_ANCHORS: [Vec2; 3] = [
     Vec2::new(0.0, 0.0),
-    Vec2::new(-320.0, 160.0),
-    Vec2::new(240.0, -480.0),
+    Vec2::new(-160.0, 0.0),
+    Vec2::new(450.0, -450.0),
 ];
 const OPEN_AIR_SLACK: f32 = 24.0;
 
@@ -898,7 +898,7 @@ mod tests {
         let mut placed = app.world_mut().query_filtered::<&Transform, With<FlyCamera>>();
         assert_eq!(
             placed.single(app.world()).expect("one camera").translation,
-            Vec3::new(-320.0, open_air_y(&config), 160.0)
+            Vec3::new(-160.0, open_air_y(&config), 0.0)
         );
     }
 
