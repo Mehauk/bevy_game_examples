@@ -1,30 +1,22 @@
-use std::f32::consts::FRAC_PI_2;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use bevy::{
     asset::{RenderAssetUsages, embedded_asset},
-    camera::primitives::Aabb,
-    camera_controller::free_camera::{FreeCamera, FreeCameraPlugin, FreeCameraState},
-    core_pipeline::{prepass::DepthPrepass, tonemapping::Tonemapping},
-    gltf::{
-        GltfExtras, GltfMaterialExtras, GltfMaterialName, GltfMeshExtras, GltfMeshName,
-        GltfSceneExtras, GltfSceneName,
-    },
-    light::{EnvironmentMapLight, GlobalAmbientLight, NotShadowCaster},
+    core_pipeline::prepass::DepthPrepass,
+    light::{EnvironmentMapLight, NotShadowCaster},
     mesh::{Indices, PrimitiveTopology},
     pbr::{ExtendedMaterial, MaterialExtension, MaterialPlugin, ScreenSpaceTransmission},
     prelude::*,
-    render::render_resource::{
-        AsBindGroup, Extent3d, ShaderType, TextureDimension, TextureFormat, TextureViewDescriptor,
-        TextureViewDimension,
-    },
+    render::render_resource::{AsBindGroup, ShaderType},
     shader::ShaderRef,
     tasks::AsyncComputeTaskPool,
 };
-use bevy_shader_kit::{
-    ShaderKitPlugin, SkyAtmosphere, SkyExt, SkyMaterial, WorldField, WorldGridSpec,
+use bevy_shader_kit::{SkyAtmosphere, SkyExt, SkyMaterial, WorldField, WorldGridSpec};
+use example_harness::{
+    HarnessConfig, HarnessHud, RenderPaceActivity, SimulationSystems, TeleportAnchors, build_app,
+    harness_camera_bundle, sky_ambient, sun_light,
 };
+use example_harness::sky_ibl::{SKY_IBL_PER_LUX, SkySample, sky_cubemap};
 use bevy_splines::{
     CorridorProfile, CrossSection, ExtrudeConfig, SampledSpline, SplineChannel, SplineSpatialIndex,
     SplineSpec, extrude_corridor,
@@ -44,7 +36,7 @@ use world_water::{
     scalar_field_image, sea_surface_offset, shore_vert_damp, terrain_field_image,
 };
 
-use crate::boat::{Boat, BoatPlugin, HULL_LENGTH};
+use crate::boat::{Boat, BoatFleet, BoatPlugin, HULL_LENGTH};
 use crate::rocks::{RockField, bake_rock_field, place_rocks, spawn_rock_props, wet_rock_models};
 
 mod boat;
@@ -723,7 +715,7 @@ impl Plugin for DemoPlugin {
             .insert_resource(RockField(rocks))
             .insert_resource(obstacles)
             .insert_resource(DemoWaterQuery::default())
-            .init_resource::<SkyIbIBake>()
+            .insert_resource(TeleportAnchors(demo_anchors()))
             .add_systems(Startup, (spawn_terrain, spawn_rock_props))
             .add_systems(PreUpdate, spawn_body_surfaces)
             .add_systems(
@@ -735,15 +727,19 @@ impl Plugin for DemoPlugin {
                     sync_terrain_wetness,
                     wet_rock_models,
                     sync_body_surfaces,
-                    sync_sky_sun,
                     drive_viewer,
                     drive_underwater_post,
-                    arrow_key_look,
+                    publish_water_hud,
                 )
                     .chain(),
             )
             .add_observer(rig_bow_wakes)
-            .add_systems(Update, trail_bow_ripples.in_set(RippleSystems::Emit))
+            .add_systems(
+                Update,
+                trail_bow_ripples
+                    .in_set(RippleSystems::Emit)
+                    .in_set(SimulationSystems),
+            )
             .add_systems(
                 FixedUpdate,
                 sample_demo_water.in_set(BuoyancySystems::Sample),
@@ -751,179 +747,57 @@ impl Plugin for DemoPlugin {
     }
 }
 
-const SKY_SUN_GLOW_PER_LUX: f32 = 1.0 / 10000.0;
-const SKY_IBL_PER_LUX: f32 = 700.0 / 10000.0;
-const SKY_IBL_FACE_TEXELS: u32 = 128;
-const SKY_IBL_DIRECTION_STEPS: f32 = 64.0;
-const SKY_GRADIENT_POWER: f32 = 0.45;
-const SKY_SUN_POWER: f32 = 12.0;
-const DEMO_SUN_ILLUMINANCE: f32 = 10000.0;
-
-#[derive(Clone, Copy, Default, PartialEq)]
-struct SkySample {
-    zenith: Vec3,
-    horizon: Vec3,
-    sun_direction: Vec3,
-    sun_glow: Vec3,
+fn demo_anchors() -> Vec<(KeyCode, Vec3, Option<Vec3>)> {
+    vec![
+        (
+            KeyCode::Digit1,
+            Vec3::new(-390.0, 215.0, 390.0),
+            Some(Vec3::new(20.0, 0.0, -20.0)),
+        ),
+        (
+            KeyCode::Digit2,
+            Vec3::new(128.0, 16.0, -46.0),
+            Some(Vec3::new(102.0, 1.5, -71.0)),
+        ),
+        (
+            KeyCode::Digit3,
+            Vec3::new(250.0, 26.0, 40.0),
+            Some(Vec3::new(160.0, 0.0, -10.0)),
+        ),
+        (
+            KeyCode::Digit4,
+            Vec3::new(200.0, -2.0, 0.0),
+            Some(Vec3::new(240.0, -3.0, 0.0)),
+        ),
+    ]
 }
 
-impl SkySample {
-    fn of(sky: &SkyAtmosphere) -> Self {
-        Self {
-            zenith: sky.zenith,
-            horizon: sky.horizon,
-            sun_direction: snapped(sky.sun_direction),
-            sun_glow: sky.sun_glow,
-        }
-    }
-
-    fn radiance(&self, direction: Vec3) -> Vec3 {
-        let gradient = direction.y.clamp(0.0, 1.0).powf(SKY_GRADIENT_POWER);
-        let glow = direction.dot(self.sun_direction).max(0.0).powf(SKY_SUN_POWER);
-        self.horizon.lerp(self.zenith, gradient) + self.sun_glow * glow
-    }
-}
-
-#[derive(Resource, Default, PartialEq)]
-struct SkyIbIBake {
-    sample: SkySample,
-    intensity: f32,
-}
-
-fn snapped(direction: Vec3) -> Vec3 {
-    (direction * SKY_IBL_DIRECTION_STEPS)
-        .round()
-        .normalize_or_zero()
-}
-
-fn cubemap_face_basis(face: usize) -> (Vec3, Vec3, Vec3) {
-    match face {
-        0 => (Vec3::X, -Vec3::Z, -Vec3::Y),
-        1 => (-Vec3::X, Vec3::Z, -Vec3::Y),
-        2 => (Vec3::Y, Vec3::X, Vec3::Z),
-        3 => (-Vec3::Y, Vec3::X, -Vec3::Z),
-        4 => (Vec3::Z, Vec3::X, -Vec3::Y),
-        _ => (-Vec3::Z, -Vec3::X, -Vec3::Y),
-    }
-}
-
-fn sky_cubemap_mip_count() -> u32 {
-    32 - SKY_IBL_FACE_TEXELS.leading_zeros()
-}
-
-fn sky_face_radiance(sample: &SkySample, side: u32, face: usize) -> Vec<Vec3> {
-    let (centre, right, up) = cubemap_face_basis(face);
-    (0..side)
-        .flat_map(|row| {
-            (0..side).map(move |column| {
-                let s = 2.0 * (column as f32 + 0.5) / side as f32 - 1.0;
-                let t = 2.0 * (row as f32 + 0.5) / side as f32 - 1.0;
-                sample.radiance((centre + right * s + up * t).normalize())
-            })
-        })
-        .collect()
-}
-
-fn halve_face(face: &[Vec3]) -> Vec<Vec3> {
-    let side = (face.len() as f32).sqrt() as u32;
-    if side < 2 {
-        return face.to_vec();
-    }
-    let side = side / 2;
-    let mut blurred = Vec::with_capacity((side * side) as usize);
-    for row in 0..side {
-        for column in 0..side {
-            let at = |row: u32, column: u32| face[(row * side * 2 + column) as usize];
-            let block = at(row * 2, column * 2)
-                + at(row * 2, column * 2 + 1)
-                + at(row * 2 + 1, column * 2)
-                + at(row * 2 + 1, column * 2 + 1);
-            blurred.push(block * 0.25);
-        }
-    }
-    blurred
-}
-
-fn sky_cubemap(sample: &SkySample) -> Image {
-    let side = SKY_IBL_FACE_TEXELS;
-    let mip_count = sky_cubemap_mip_count();
-    let mut faces: Vec<Vec<Vec3>> = (0..6)
-        .map(|face| sky_face_radiance(sample, side, face))
-        .collect();
-    let mut data = Vec::with_capacity(6 * (side * side) as usize * 8);
-    for face in 0..6 {
-        for _ in 0..mip_count {
-            for radiance in &faces[face] {
-                for channel in [radiance.x, radiance.y, radiance.z, 1.0] {
-                    data.extend_from_slice(&half::f16::from_f32(channel).to_le_bytes());
-                }
-            }
-            faces[face] = halve_face(&faces[face]);
-        }
-    }
-    let mut image = Image::new_uninit(
-        Extent3d {
-            width: side,
-            height: side,
-            depth_or_array_layers: 6,
-        },
-        TextureDimension::D2,
-        TextureFormat::Rgba16Float,
-        RenderAssetUsages::RENDER_WORLD,
-    );
-    image.data = Some(data);
-    image.texture_descriptor.mip_level_count = mip_count;
-    image.texture_view_descriptor = Some(TextureViewDescriptor {
-        dimension: Some(TextureViewDimension::Cube),
-        mip_level_count: Some(mip_count),
-        ..default()
-    });
-    image
-}
-
-fn sync_sky_sun(
-    lights: Query<(&DirectionalLight, &Transform)>,
-    sky_handles: Query<&MeshMaterial3d<SkyMaterial>>,
-    mut sky_materials: ResMut<Assets<SkyMaterial>>,
-    mut ibls: Query<&mut EnvironmentMapLight>,
-    mut images: ResMut<Assets<Image>>,
-    mut bake: ResMut<SkyIbIBake>,
+fn publish_water_hud(
+    sea: Res<SeaState>,
+    shared: Res<DemoWaterQuery>,
+    fleet: Res<BoatFleet>,
+    cameras: Query<&Transform, With<DemoCamera>>,
+    mut hud: ResMut<HarnessHud>,
 ) {
-    let Some((light, transform)) = lights.iter().next() else {
-        return;
-    };
-    let Some(handle) = sky_handles.iter().next() else {
-        return;
-    };
-    let Some(mut material) = sky_materials.get_mut(handle.id()) else {
-        return;
-    };
-    let direction = -*transform.forward();
-    let glow = light.color.to_linear().to_vec3() * (light.illuminance * SKY_SUN_GLOW_PER_LUX);
-    let atmosphere = &mut material.extension.atmosphere;
-    if atmosphere.sun_direction != direction {
-        atmosphere.sun_direction = direction;
-    }
-    if atmosphere.sun_glow != glow {
-        atmosphere.sun_glow = glow;
-    }
-
-    let target = SkyIbIBake {
-        sample: SkySample::of(atmosphere),
-        intensity: light.illuminance * SKY_IBL_PER_LUX,
-    };
-    if *bake == target {
-        return;
-    }
-    let Some(mut ibl) = ibls.iter_mut().next() else {
-        return;
-    };
-    if let Some(mut image) = images.get_mut(ibl.specular_map.id()) {
-        *image = sky_cubemap(&target.sample);
-    }
-    ibl.intensity = target.intensity;
-    *bake = target;
+    let eye = cameras
+        .single()
+        .map(|transform| transform.translation)
+        .unwrap_or(Vec3::ZERO);
+    hud.set_section(
+        "water",
+        format!(
+            "sea {:+.1} m   fft {}   eye ({:.0}, {:.0}, {:.0})   fleet {:.0} m/s",
+            sea.sea_level,
+            if shared.fft_live { "live" } else { "baked" },
+            eye.x,
+            eye.y,
+            eye.z,
+            fleet.speed,
+        ),
+    );
 }
+
+const DEMO_SUN_ILLUMINANCE: f32 = 10000.0;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Reflect, ShaderType)]
@@ -1244,9 +1118,13 @@ fn rebuild_demo_water_query(
     bake: Option<Res<FftBakeReceiver>>,
     mut baked: Local<BakedSwell>,
     mut shared: ResMut<DemoWaterQuery>,
+    activity: Option<ResMut<RenderPaceActivity>>,
 ) {
     baked.carry(&sea, bake.is_some());
     shared.fft_live = baked.swell.is_some();
+    if let Some(mut activity) = activity {
+        activity.keep_awake = bake.is_some();
+    }
     shared.query = field.water_query(
         &sea,
         (*staircase).clone(),
@@ -1406,38 +1284,6 @@ fn drive_underwater_post(
     );
 }
 
-const LOOK_RADIANS_PER_SECOND: f32 = 1.2;
-
-fn arrow_key_look(
-    time: Res<Time>,
-    keys: Res<ButtonInput<KeyCode>>,
-    mut cameras: Query<(&mut Transform, &mut FreeCameraState), With<DemoCamera>>,
-) {
-    let mut look = Vec2::ZERO;
-    if keys.pressed(KeyCode::ArrowLeft) {
-        look.x += 1.0;
-    }
-    if keys.pressed(KeyCode::ArrowRight) {
-        look.x -= 1.0;
-    }
-    if keys.pressed(KeyCode::ArrowUp) {
-        look.y += 1.0;
-    }
-    if keys.pressed(KeyCode::ArrowDown) {
-        look.y -= 1.0;
-    }
-    if look == Vec2::ZERO {
-        return;
-    }
-    let dt = time.delta_secs().min(0.05);
-    for (mut transform, mut state) in &mut cameras {
-        state.yaw += look.x * LOOK_RADIANS_PER_SECOND * dt;
-        state.pitch =
-            (state.pitch + look.y * LOOK_RADIANS_PER_SECOND * dt).clamp(-FRAC_PI_2, FRAC_PI_2);
-        transform.rotation = Quat::from_euler(EulerRot::ZYX, 0.0, state.yaw, state.pitch);
-    }
-}
-
 fn heightfield_mesh(bed: &Staircase, cells: u32, bounds_min: Vec2, size: Vec2) -> Mesh {
     let side = cells.max(2) as usize;
     let step = size / (side - 1) as f32;
@@ -1526,25 +1372,14 @@ fn grid_quad(bounds: (Vec2, Vec2), level: f32, cells: usize) -> Mesh {
     mesh
 }
 
-fn brp_extras_plugin(
-) -> bevy_brp_extras::BrpExtrasPlugin<bevy_brp_extras::PortConfigured> {
-    let port = std::env::var("BRP_EXTRAS_PORT")
-        .ok()
-        .and_then(|value| value.parse::<u16>().ok())
-        .unwrap_or(15711);
-    bevy_brp_extras::BrpExtrasPlugin::with_port(port)
-}
-
 fn main() {
-    let asset_plugin = AssetPlugin {
-        file_path: asset_root(),
+    let mut app = build_app(HarnessConfig {
+        default_brp_port: Some(15711),
+        sky_ibl: true,
         ..default()
-    };
-    let mut app = App::new();
-    app.add_plugins(DefaultPlugins.set(asset_plugin));
+    });
     embedded_asset!(app, "shaders/wet_sand.wesl");
-    app.add_plugins(ShaderKitPlugin)
-        .add_plugins(WaterKitPlugin)
+    app.add_plugins(WaterKitPlugin)
         .add_plugins(WaterPlugin)
         .insert_resource(WaterQualityConfig {
             volumetric_underwater: true,
@@ -1552,49 +1387,12 @@ fn main() {
         })
         .add_plugins(BoatPlugin)
         .add_plugins(DemoPlugin)
-        .add_plugins(FreeCameraPlugin)
         .add_plugins(MaterialPlugin::<SkyMaterial>::default())
         .add_plugins(MaterialPlugin::<TerrainWetMaterial>::default())
-        .insert_resource(GlobalAmbientLight {
-            color: Color::srgb(0.6, 0.72, 0.85),
-            brightness: 260.0,
-            ..default()
-        })
-        .add_plugins(brp_extras_plugin());
-    register_scene_types(&mut app);
+        .insert_resource(sky_ambient(260.0))
+        .register_type::<MeshMaterial3d<TerrainWetMaterial>>();
     app.add_systems(Startup, spawn_view);
     app.run();
-}
-
-fn register_scene_types(app: &mut App) {
-    app.register_type::<Transform>()
-        .register_type::<TransformTreeChanged>()
-        .register_type::<GlobalTransform>()
-        .register_type::<Name>()
-        .register_type::<Children>()
-        .register_type::<ChildOf>()
-        .register_type::<Visibility>()
-        .register_type::<InheritedVisibility>()
-        .register_type::<ViewVisibility>()
-        .register_type::<Aabb>()
-        .register_type::<Mesh3d>()
-        .register_type::<MeshMaterial3d<StandardMaterial>>()
-        .register_type::<MeshMaterial3d<TerrainWetMaterial>>()
-        .register_type::<EnvironmentMapLight>()
-        .register_type::<GltfExtras>()
-        .register_type::<GltfSceneExtras>()
-        .register_type::<GltfSceneName>()
-        .register_type::<GltfMeshExtras>()
-        .register_type::<GltfMeshName>()
-        .register_type::<GltfMaterialExtras>()
-        .register_type::<GltfMaterialName>();
-}
-
-fn asset_root() -> String {
-    let beside_manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../example_assets");
-    let base = bevy_shader_kit::root_base("example_assets").unwrap_or(beside_manifest);
-    let absolute = std::path::absolute(&base).unwrap_or(base);
-    absolute.display().to_string().replace('\\', "/")
 }
 
 fn spawn_view(
@@ -1610,40 +1408,25 @@ fn spawn_view(
     let sky = images.add(sky_cubemap(&SkySample::of(&atmosphere)));
 
     commands.spawn((
+        harness_camera_bundle(
+            25.0,
+            24000.0,
+            Transform::from_xyz(-390.0, 215.0, 390.0).looking_at(Vec3::new(20.0, 0.0, -20.0), Vec3::Y),
+        ),
         Name::new("Demo Camera"),
-        Camera3d::default(),
-        Tonemapping::AcesFitted,
-        Projection::Perspective(PerspectiveProjection {
-            far: 24000.0,
-            ..default()
-        }),
+        DemoCamera,
         DepthPrepass,
         ScreenSpaceTransmission::default(),
-        DemoCamera,
         UnderwaterPostProcess::default(),
-        FreeCamera {
-            walk_speed: 25.0,
-            run_speed: 120.0,
-            ..default()
-        },
         EnvironmentMapLight {
             diffuse_map: sky.clone(),
             specular_map: sky,
             intensity: DEMO_SUN_ILLUMINANCE * SKY_IBL_PER_LUX,
             ..default()
         },
-        Transform::from_xyz(-390.0, 215.0, 390.0).looking_at(Vec3::new(20.0, 0.0, -20.0), Vec3::Y),
     ));
 
-    commands.spawn((
-        DirectionalLight {
-            color: Color::srgb(0.98, 0.95, 0.82),
-            illuminance: DEMO_SUN_ILLUMINANCE,
-            shadow_maps_enabled: true,
-            ..default()
-        },
-        Transform::from_xyz(0.0, 0.0, 0.0).looking_at(Vec3::new(0.35, -0.6, -0.25), Vec3::Y),
-    ));
+    commands.spawn(sun_light(DEMO_SUN_ILLUMINANCE, true));
 
     commands.spawn((
         Name::new("SkyBox"),
@@ -2744,159 +2527,203 @@ mod tests {
         );
     }
 
-    fn cubemap_texel(image: &Image, face: usize, row: u32, column: u32) -> Vec3 {
-        let face_texels: usize = (0..sky_cubemap_mip_count())
-            .map(|level| (SKY_IBL_FACE_TEXELS >> level) as usize)
-            .map(|side| side * side)
-            .sum();
-        let offset = (face * face_texels + (row * SKY_IBL_FACE_TEXELS + column) as usize) * 8;
-        let data = image.data.as_deref().expect("a baked cubemap carries texels");
-        let channels: [f32; 3] = std::array::from_fn(|channel| {
-            let pair = [data[offset + channel * 2], data[offset + channel * 2 + 1]];
-            half::f16::from_le_bytes(pair).to_f32()
-        });
-        Vec3::from_array(channels)
+    use crate::boat::{
+        BoatSystems, PatrolRoute, float_hull, moor_the_fleet, rig_hull, sail_fleet,
+    };
+    use example_harness::{FreezePlugin, SimulationFreeze, SimulationSystems};
+    use world_water::buoyancy::settle_hulls;
+
+    fn frozen_water_app() -> (App, Entity, Entity) {
+        let (staircase, bodies, field) = world();
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_plugins(FreezePlugin::new(SimulationFreeze {
+                frozen: true,
+                ..default()
+            }))
+            .insert_resource(TimeUpdateStrategy::ManualDuration(std::time::Duration::from_millis(
+                20,
+            )))
+            .insert_resource(demo_sea())
+            .insert_resource(staircase)
+            .insert_resource(bodies)
+            .insert_resource(field)
+            .insert_resource(DemoWaterQuery::default())
+            .init_resource::<RippleField>()
+            .init_resource::<BoatFleet>()
+            .insert_resource(PatrolRoute::circuit())
+            .add_observer(float_hull)
+            .add_observer(rig_hull)
+            .add_observer(rig_bow_wakes)
+            .add_systems(
+                Update,
+                (rebuild_demo_water_query, drive_underwater_post).chain(),
+            )
+            .add_systems(
+                Update,
+                trail_bow_ripples.in_set(SimulationSystems),
+            )
+            .add_systems(
+                FixedUpdate,
+                (
+                    (sail_fleet, moor_the_fleet)
+                        .chain()
+                        .in_set(BoatSystems::Sail)
+                        .before(BuoyancySystems::Sample),
+                    sample_demo_water.in_set(BuoyancySystems::Sample),
+                    settle_hulls.after(BuoyancySystems::Sample),
+                ),
+            );
+        let hull = app
+            .world_mut()
+            .spawn((
+                Boat::default(),
+                Visibility::default(),
+                Transform::from_xyz(0.0, 0.0, 0.0),
+            ))
+            .id();
+        let camera = app
+            .world_mut()
+            .spawn((
+                DemoCamera,
+                UnderwaterPostProcess::default(),
+                Transform::from_xyz(200.0, 5.0, 0.0),
+                GlobalTransform::from_xyz(200.0, 5.0, 0.0),
+            ))
+            .id();
+        (app, hull, camera)
     }
 
-    #[test]
-    fn the_cubemap_faces_point_down_six_distinct_axes() {
-        let centres: Vec<Vec3> = (0..6).map(|face| cubemap_face_basis(face).0).collect();
-        for (index, centre) in centres.iter().enumerate() {
-            let reach = centre.abs().x + centre.abs().y + centre.abs().z;
-            assert_eq!(reach, 1.0, "face {index} must look straight down an axis");
-            assert!(
-                centres.iter().skip(index + 1).all(|other| *other != *centre),
-                "two faces share a view direction"
-            );
+    fn sea_sample(app: &App) -> WaterSample {
+        app.world()
+            .resource::<DemoWaterQuery>()
+            .query
+            .sample(Vec2::new(200.0, 0.0))
+            .expect("open sea")
+    }
+
+    fn step_frozen(app: &mut App, frames: u32) {
+        app.world_mut()
+            .resource_mut::<SimulationFreeze>()
+            .step_frames = frames;
+        for _ in 0..frames {
+            app.update();
         }
     }
 
     #[test]
-    fn the_cubemap_faces_hold_a_right_handed_basis() {
-        for face in 0..6 {
-            let (centre, right, up) = cubemap_face_basis(face);
-            assert_eq!(
-                up.cross(right),
-                centre,
-                "face {face} would mirror the sky it samples"
-            );
+    fn a_frozen_water_frame_holds_swells_ripples_and_hull_still() {
+        let (mut app, hull, camera) = frozen_water_app();
+        step_frozen(&mut app, 128);
+        assert!(app.world().resource::<SimulationFreeze>().frozen);
+        assert!(
+            app.world().resource::<RippleField>().waves.len() > 0,
+            "the stepped seconds paid out bow ripples"
+        );
+        let moved = app.world().get::<Transform>(hull).expect("the hull");
+        assert!(
+            moved.translation.length() > 1.0,
+            "the fleet sailed while stepping: {moved:?}"
+        );
+
+        let sample = sea_sample(&app);
+        let boat = *app.world().get::<Transform>(hull).expect("the hull");
+        let waves = app.world().resource::<RippleField>().waves.len();
+        let post_time = app
+            .world()
+            .get::<UnderwaterPostProcess>(camera)
+            .expect("the camera carries the post process")
+            .time;
+
+        for _ in 0..20 {
+            app.update();
         }
-    }
 
-    #[test]
-    fn the_cubemap_bakes_a_mip_chain_for_every_face() {
-        let image = sky_cubemap(&SkySample::default());
+        let held = sea_sample(&app);
+        assert_eq!(held.surface, sample.surface, "the swell phase holds");
+        assert_eq!(held.normal, sample.normal, "the swell slope holds");
         assert_eq!(
-            image.texture_descriptor.mip_level_count,
-            sky_cubemap_mip_count(),
-            "the specular sampler reads roughness as a mip, so every level must exist"
+            *app.world().get::<Transform>(hull).expect("the hull"),
+            boat,
+            "the hull rides a frozen sea"
         );
-        let texels: u32 = (0..6)
-            .map(|_| {
-                (0..sky_cubemap_mip_count())
-                    .map(|level| SKY_IBL_FACE_TEXELS >> level)
-                    .map(|side| side * side)
-                    .sum::<u32>()
-            })
-            .sum();
         assert_eq!(
-            image.data.as_deref().expect("a baked cubemap carries texels").len(),
-            texels as usize * 8
+            app.world().resource::<RippleField>().waves.len(),
+            waves,
+            "no ripples pay out while frozen"
         );
-    }
-
-    #[test]
-    fn the_bake_rebakes_only_when_the_sun_moves_a_step() {
-        let near = Vec3::new(-0.35, 0.6, 0.25).normalize();
-        let drift = (near + Vec3::X * 1.0e-3).normalize();
         assert_eq!(
-            snapped(near),
-            snapped(drift),
-            "a hair of drift must not rebake the whole cubemap"
+            app.world()
+                .get::<UnderwaterPostProcess>(camera)
+                .expect("the camera carries the post process")
+                .time,
+            post_time,
+            "shader time holds with the clock"
         );
-        let step = (near + Vec3::X * 0.05).normalize();
-        assert_ne!(snapped(near), snapped(step));
     }
 
     #[test]
-    fn halving_a_face_preserves_its_mean_radiance() {
-        let face: Vec<Vec3> = (0..16).map(|index| Vec3::splat(index as f32)).collect();
-        let blurred = halve_face(&face);
-        let mean = |face: &[Vec3]| face.iter().map(|v| v.x).sum::<f32>() / face.len() as f32;
-        assert_eq!(blurred.len(), 4);
-        assert!((mean(&face) - mean(&blurred)).abs() < 1.0e-5);
-    }
+    fn stepping_a_frozen_water_frame_advances_exactly_one_tick() {
+        let (mut app, hull, _camera) = frozen_water_app();
+        step_frozen(&mut app, 64);
+        let before = sea_sample(&app);
+        let before_boat = app
+            .world()
+            .get::<Transform>(hull)
+            .expect("the hull")
+            .translation;
 
-    #[test]
-    fn the_sky_cubemap_puts_zenith_overhead_and_horizon_all_round() {
-        let sample = SkySample {
-            zenith: Vec3::new(0.0, 0.0, 1.0),
-            horizon: Vec3::new(1.0, 0.0, 0.0),
-            sun_direction: Vec3::Y,
-            sun_glow: Vec3::ZERO,
-        };
-        let image = sky_cubemap(&sample);
-        let centre = SKY_IBL_FACE_TEXELS / 2;
-        let overhead = cubemap_texel(&image, 2, centre, centre);
-        assert!(
-            overhead.z > 0.9,
-            "the +Y face looks straight up, so it must read the zenith: {overhead}"
-        );
-        for side in [0usize, 1, 3, 4, 5] {
-            let facing = cubemap_texel(&image, side, centre, centre);
-            assert!(
-                facing.x > 0.9,
-                "face {side} faces the horizon, so it must read the horizon: {facing}"
-            );
+        step_frozen(&mut app, 1);
+        let after = sea_sample(&app);
+        assert_ne!(after.surface, before.surface, "one tick moves the swell");
+        let after_boat = app
+            .world()
+            .get::<Transform>(hull)
+            .expect("the hull")
+            .translation;
+        assert_ne!(after_boat, before_boat, "one tick moves the hull");
+
+        for _ in 0..5 {
+            app.update();
         }
+        let held = sea_sample(&app);
+        assert_eq!(held.surface, after.surface, "the tick holds after it is spent");
+        assert_eq!(
+            app.world()
+                .get::<Transform>(hull)
+                .expect("the hull")
+                .translation,
+            after_boat,
+            "the hull holds after the tick is spent"
+        );
     }
 
     #[test]
-    fn the_sky_cubemap_burns_the_sun_into_its_own_face() {
-        let sample = SkySample {
-            zenith: Vec3::ZERO,
-            horizon: Vec3::ZERO,
-            sun_direction: -Vec3::Z,
-            sun_glow: Vec3::splat(1.0),
-        };
-        let image = sky_cubemap(&sample);
-        let centre = SKY_IBL_FACE_TEXELS / 2;
-        let facing = cubemap_texel(&image, 5, centre, centre);
-        let away = cubemap_texel(&image, 4, centre, centre);
-        assert!(
-            facing.x > 0.9,
-            "the -Z face centre stares at the sun and must hold it: {facing}"
-        );
-        assert!(
-            away.length() < 1.0e-3,
-            "the face turned away from the sun stays dark: {away}"
-        );
-    }
+    fn moving_the_camera_under_frozen_water_updates_post_process_without_advancing_time() {
+        let (mut app, _hull, camera) = frozen_water_app();
+        step_frozen(&mut app, 64);
+        let frozen_at = app.world().resource::<Time<Virtual>>().elapsed_secs();
+        assert!((frozen_at - 1.0).abs() < 1.0e-6, "frozen at one second");
 
-    fn sky_power(source: &str, name: &str) -> f32 {
-        let marker = format!("{name}: f32 = ");
-        let start = source.find(&marker).expect("the sky shader declares it") + marker.len();
-        source[start..]
-            .split(';')
-            .next()
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap()
-    }
+        app.world_mut()
+            .get_mut::<Transform>(camera)
+            .expect("the camera")
+            .translation
+            .y = -1.0;
+        *app.world_mut()
+            .get_mut::<GlobalTransform>(camera)
+            .expect("the camera") = GlobalTransform::from_xyz(200.0, -1.0, 0.0);
+        app.update();
 
-    #[test]
-    fn the_environment_map_reuses_the_sky_shaders_powers() {
-        let sky = include_str!("../../../crates/bevy_shader_kit/src/shaders/sky/sky.wesl");
-        assert_eq!(
-            sky_power(sky, "SKY_GRADIENT_POWER"),
-            SKY_GRADIENT_POWER,
-            "the mirrored sky gradient drifted from the shader that draws the sky"
-        );
-        assert_eq!(
-            sky_power(sky, "SKY_SUN_POWER"),
-            SKY_SUN_POWER,
-            "the mirrored sun disc drifted from the shader that draws the sun"
+        let post = app
+            .world()
+            .get::<UnderwaterPostProcess>(camera)
+            .expect("the camera carries the post process");
+        assert_eq!(post.enabled, 1, "the dive reads underwater on the frozen frame");
+        assert!(
+            (post.time - 1.0).abs() < 1.0e-6,
+            "the post process time stays pinned while frozen: {}",
+            post.time
         );
     }
 }

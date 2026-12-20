@@ -10,7 +10,9 @@ use bevy::{
 use bevy_shader_kit::math::{lerp, smoothstep};
 use bevy_shader_kit::noise3d::noise_texel_value;
 
-use super::{HORIZON_COLOR, SUNLIGHT_DIRECTION};
+use example_harness::lighting::SUNLIGHT_DIRECTION;
+
+use super::HORIZON_COLOR;
 
 pub const SKY_FACE_TEXELS: u32 = 256;
 

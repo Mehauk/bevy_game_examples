@@ -6,8 +6,7 @@ description = "Standalone demo for the world_water module: terrace, lakes, river
 
 [dependencies]
 bevy = { version = "0.20.1", features = ["bevy_camera_controller", "free_camera", "file_watcher", "jpeg", "png"] }
-bevy_brp_extras = "0.23"
 bevy_shader_kit = { path = "../../crates/bevy_shader_kit" }
 bevy_splines = { path = "../../crates/bevy_splines" }
-half = "2.7"
+example_harness = { path = "../_harness" }
 world_water = { path = "../../modules/world_water" }

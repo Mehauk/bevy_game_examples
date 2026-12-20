@@ -1,0 +1,11 @@
+[package]
+name = "example_harness"
+version = "0.1.0"
+edition = "2024"
+description = "Shared viewer infrastructure for the example apps"
+
+[dependencies]
+bevy = { version = "0.20.1", features = ["bevy_camera_controller", "free_camera", "file_watcher"] }
+bevy_brp_extras = "0.23"
+bevy_shader_kit = { path = "../../crates/bevy_shader_kit" }
+half = "2.7"

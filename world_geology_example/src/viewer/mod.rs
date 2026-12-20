@@ -1,18 +1,12 @@
 use std::collections::HashMap;
-use std::f32::consts::FRAC_PI_2;
-use std::time::Duration;
 
-use bevy::camera_controller::free_camera::{FreeCamera, FreeCameraPlugin, FreeCameraState};
-use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
+use bevy::camera_controller::free_camera::FreeCamera;
 use bevy::gizmos::gizmos::Gizmos;
-use bevy::light::GlobalAmbientLight;
-use bevy::pbr::wireframe::{WireframeConfig, WireframePlugin};
 use bevy::pbr::{DistanceFog, FogFalloff};
 use bevy::prelude::*;
 use bevy::shader::Shader;
-use bevy::window::PresentMode;
-use bevy::winit::{UpdateMode, WinitSettings};
-use bevy_shader_kit::shader_override::install_shader_override;
+use example_harness::shader_reload::{override_from_disk, reload_in_place};
+use example_harness::{HarnessCamera, HarnessHud, RenderPaceActivity, TeleportAnchors};
 
 use world_geology::marching_cubes::{
     BUILD_COLUMNS_SHADER_PATH, BUILD_DENSITIES_SHADER_PATH, BUILD_LANDMASS_SHADER_PATH,
@@ -28,15 +22,8 @@ use world_geology::streaming::voxel::{VoxelStreamer, key_aabb};
 
 pub mod sky;
 
-#[derive(Component)]
-pub struct FlyCamera;
-
-#[derive(Component)]
-struct HudText;
-
 #[derive(Resource, Default)]
-struct DebugModes {
-    wireframe: bool,
+struct GeologyDebugModes {
     block_bounds: bool,
     ground_collision: bool,
 }
@@ -44,12 +31,6 @@ struct DebugModes {
 #[derive(Resource, Default)]
 pub struct DensityHotReload {
     pub message: String,
-}
-
-#[derive(Resource, Default)]
-struct RenderPace {
-    idle_for: f32,
-    uncapped: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -90,15 +71,6 @@ const HOT_LIBRARIES: [&str; 6] = [
     GEOLOGY_SHADE_LIBRARY_SHADER,
 ];
 
-const MIN_SPEED: f32 = 5.0;
-const MAX_SPEED: f32 = 400.0;
-const RUN_RATIO: f32 = 4.0;
-const SPEED_STEP: f32 = 1.25;
-const LOOK_RADIANS_PER_SECOND: f32 = 1.2;
-const IDLE_BEFORE_REACTIVE: f32 = 2.0;
-const IDLE_WAKE: Duration = Duration::from_millis(500);
-const IDLE_WAKE_BLURRED: Duration = Duration::from_secs(1);
-const ACTIVE_WAKE: Duration = Duration::from_micros(16_667);
 const EYE_HEIGHT: f32 = 3.0;
 const GROUND_REACH: f32 = 64.0;
 const PUSHED_TAG_BASE: u32 = 1024;
@@ -114,22 +86,20 @@ pub fn open_air_y(config: &GeologyConfig) -> f32 {
     config.stream_ceiling() + OPEN_AIR_SLACK
 }
 
+pub fn geology_anchors(config: &GeologyConfig) -> Vec<(KeyCode, Vec3, Option<Vec3>)> {
+    TELEPORT_ANCHORS
+        .iter()
+        .zip([KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3])
+        .map(|(anchor, key)| (key, Vec3::new(anchor.x, open_air_y(config), anchor.y), None))
+        .collect()
+}
+
 pub const HORIZON_COLOR: Color = Color::srgb(0.50, 0.64, 0.82);
 pub const HAZE_TRANSMITTANCE_AT_FADE: f32 = 0.15;
 pub const HAZE_CLEAR_METRES: f32 = 32.0;
 pub const FAR_OVER_REACH: f32 = 4.0;
-pub const SUNLIGHT_DIRECTION: Vec3 = Vec3::new(0.35, -0.6, -0.25);
 pub const SUN_ILLUMINANCE: f32 = 9500.0;
 pub const SKY_AMBIENT_ILLUMINANCE: f32 = 1200.0;
-pub const SKY_AMBIENT_COLOR: Color = Color::srgb(0.6, 0.72, 0.85);
-
-pub fn sky_ambient() -> GlobalAmbientLight {
-    GlobalAmbientLight {
-        color: SKY_AMBIENT_COLOR,
-        brightness: SKY_AMBIENT_ILLUMINANCE,
-        ..default()
-    }
-}
 
 pub fn haze_density(fade_inner: f32) -> f32 {
     (-HAZE_TRANSMITTANCE_AT_FADE.ln()).sqrt() / fade_inner
@@ -159,24 +129,15 @@ pub struct ViewerPlugin;
 
 impl Plugin for ViewerPlugin {
     fn build(&self, app: &mut App) {
-        app.add_plugins((
-            WireframePlugin::default(),
-            FreeCameraPlugin,
-            FrameTimeDiagnosticsPlugin::default(),
-        ))
-            .init_resource::<DebugModes>()
+        let anchors = TeleportAnchors(geology_anchors(app.world().resource::<GeologyConfig>()));
+        app.insert_resource(anchors)
+            .init_resource::<GeologyDebugModes>()
             .init_resource::<DensityHotReload>()
             .init_resource::<GroundProbe>()
-            .init_resource::<RenderPace>()
             .init_resource::<ArenaLog>()
-            .init_resource::<WinitSettings>()
-            .add_systems(Startup, spawn_hud)
             .add_systems(
                 Update,
                 (
-                    adjust_speed,
-                    teleport,
-                    arrow_key_look,
                     collect_ground_probes,
                     probe_ground_below_cameras,
                     keep_camera_above_ground,
@@ -188,149 +149,29 @@ impl Plugin for ViewerPlugin {
                 (
                     toggle_debug_modes,
                     regenerate_on_demand,
-                    toggle_uncapped,
                     reload_density_shaders,
                     draw_block_bounds,
+                    update_render_activity,
                 ),
             )
-            .add_systems(Update, (update_hud, log_arena, gate_rendering));
+            .add_systems(Update, (publish_geology_hud, log_arena));
     }
 }
 
-fn adjust_speed(
-    keys: Res<ButtonInput<KeyCode>>,
-    mut cameras: Query<&mut FreeCamera, With<FlyCamera>>,
+fn update_render_activity(
+    streamer: Res<VoxelStreamer>,
+    mut activity: ResMut<RenderPaceActivity>,
 ) {
-    let faster = keys.pressed(KeyCode::BracketRight);
-    if faster == keys.pressed(KeyCode::BracketLeft) {
-        return;
-    }
-    let factor = if faster {
-        SPEED_STEP
-    } else {
-        1.0 / SPEED_STEP
-    };
-    for mut camera in &mut cameras {
-        camera.walk_speed = (camera.walk_speed * factor).clamp(MIN_SPEED, MAX_SPEED);
-        camera.run_speed = camera.walk_speed * RUN_RATIO;
-    }
-}
-
-fn gate_rendering(
-    time: Res<Time>,
-    keys: Res<ButtonInput<KeyCode>>,
-    streamer: Option<Res<VoxelStreamer>>,
-    mut settings: ResMut<WinitSettings>,
-    mut pace: ResMut<RenderPace>,
-) {
-    let streaming = match &streamer {
-        Some(streamer) => streamer
-            .desired
-            .iter()
-            .any(|key| !streamer.pool.is_finished(*key)),
-        _ => true,
-    };
-    if streaming || keys.get_pressed().len() > 0 {
-        pace.idle_for = 0.0;
-    } else {
-        pace.idle_for += time.delta_secs();
-    }
-    let idle = pace.idle_for >= IDLE_BEFORE_REACTIVE;
-    settings.focused_mode = if idle {
-        UpdateMode::reactive(IDLE_WAKE)
-    } else {
-        UpdateMode::Continuous
-    };
-    settings.unfocused_mode = if idle {
-        UpdateMode::reactive_low_power(IDLE_WAKE_BLURRED)
-    } else {
-        UpdateMode::reactive_low_power(ACTIVE_WAKE)
-    };
-}
-
-fn toggle_uncapped(
-    keys: Res<ButtonInput<KeyCode>>,
-    mut windows: Query<&mut Window>,
-    mut pace: ResMut<RenderPace>,
-) {
-    if !keys.just_pressed(KeyCode::F8) {
-        return;
-    }
-    pace.uncapped = !pace.uncapped;
-    let mode = if pace.uncapped {
-        PresentMode::Immediate
-    } else {
-        PresentMode::Fifo
-    };
-    for mut window in &mut windows {
-        window.present_mode = mode;
-    }
-    info!(
-        "present mode {}",
-        if pace.uncapped { "immediate" } else { "fifo" }
-    );
-}
-
-fn teleport(
-    keys: Res<ButtonInput<KeyCode>>,
-    config: Res<GeologyConfig>,
-    mut cameras: Query<&mut Transform, With<FlyCamera>>,
-) {
-    let targets = [
-        (KeyCode::Digit1, 0),
-        (KeyCode::Digit2, 1),
-        (KeyCode::Digit3, 2),
-    ];
-    for (key, index) in targets {
-        if !keys.just_pressed(key) {
-            continue;
-        }
-        let anchor = TELEPORT_ANCHORS[index];
-        for mut transform in &mut cameras {
-            transform.translation = Vec3::new(anchor.x, open_air_y(&config), anchor.y);
-        }
-    }
-}
-
-fn arrow_key_look(
-    time: Res<Time>,
-    keys: Res<ButtonInput<KeyCode>>,
-    mut cameras: Query<(&mut Transform, &mut FreeCameraState), With<FlyCamera>>,
-) {
-    let mut look = Vec2::ZERO;
-    if keys.pressed(KeyCode::ArrowLeft) {
-        look.x += 1.0;
-    }
-    if keys.pressed(KeyCode::ArrowRight) {
-        look.x -= 1.0;
-    }
-    if keys.pressed(KeyCode::ArrowUp) {
-        look.y += 1.0;
-    }
-    if keys.pressed(KeyCode::ArrowDown) {
-        look.y -= 1.0;
-    }
-    if look == Vec2::ZERO {
-        return;
-    }
-    let dt = time.delta_secs().min(0.05);
-    for (mut transform, mut state) in &mut cameras {
-        state.yaw += look.x * LOOK_RADIANS_PER_SECOND * dt;
-        state.pitch =
-            (state.pitch + look.y * LOOK_RADIANS_PER_SECOND * dt).clamp(-FRAC_PI_2, FRAC_PI_2);
-        transform.rotation = Quat::from_euler(EulerRot::ZYX, 0.0, state.yaw, state.pitch);
-    }
+    activity.keep_awake = streamer
+        .desired
+        .iter()
+        .any(|key| !streamer.pool.is_finished(*key));
 }
 
 fn toggle_debug_modes(
     keys: Res<ButtonInput<KeyCode>>,
-    mut modes: ResMut<DebugModes>,
-    mut wireframe: ResMut<WireframeConfig>,
+    mut modes: ResMut<GeologyDebugModes>,
 ) {
-    if keys.just_pressed(KeyCode::F2) {
-        modes.wireframe = !modes.wireframe;
-        wireframe.global = modes.wireframe;
-    }
     if keys.just_pressed(KeyCode::F3) {
         modes.block_bounds = !modes.block_bounds;
     }
@@ -351,49 +192,6 @@ fn regenerate_on_demand(
     status.message = "terrain rebuilt from scratch".to_string();
 }
 
-fn shader_file(embedded: &str) -> &str {
-    embedded.rsplit('/').next().unwrap_or(embedded)
-}
-
-fn shader_disk_path(embedded: &str) -> String {
-    match embedded.strip_prefix(EMBEDDED_PREFIX) {
-        Some(relative) => format!("{SHADER_ASSET_ROOT}/{relative}"),
-        None => embedded.to_string(),
-    }
-}
-
-fn read_disk_shader(embedded: &str, missing: &mut Vec<String>) -> Option<String> {
-    match std::fs::read_to_string(shader_disk_path(embedded)) {
-        Ok(source) => Some(source),
-        Err(_) => {
-            missing.push(shader_file(embedded).to_string());
-            None
-        }
-    }
-}
-
-fn override_from_disk(
-    shaders: &mut Assets<Shader>,
-    embedded: &str,
-    missing: &mut Vec<String>,
-) -> Option<Handle<Shader>> {
-    let source = read_disk_shader(embedded, missing)?;
-    Some(install_shader_override(shaders, source, embedded.to_string()))
-}
-
-fn reload_in_place(
-    assets: &AssetServer,
-    shaders: &mut Assets<Shader>,
-    embedded: &str,
-    missing: &mut Vec<String>,
-) {
-    let Some(source) = read_disk_shader(embedded, missing) else {
-        return;
-    };
-    let handle: Handle<Shader> = assets.load(embedded.to_string());
-    let _ = shaders.insert(handle.id(), Shader::from_wesl(source, embedded.to_string()));
-}
-
 fn reload_density_shaders(
     keys: Res<ButtonInput<KeyCode>>,
     assets: Res<AssetServer>,
@@ -406,16 +204,36 @@ fn reload_density_shaders(
     }
     let mut missing: Vec<String> = Vec::new();
     for embedded in HOT_LIBRARIES {
-        reload_in_place(&assets, &mut shaders, embedded, &mut missing);
+        reload_in_place(
+            &assets,
+            &mut shaders,
+            embedded,
+            EMBEDDED_PREFIX,
+            SHADER_ASSET_ROOT,
+            &mut missing,
+        );
     }
-    let landmass = override_from_disk(&mut shaders, BUILD_LANDMASS_SHADER_PATH, &mut missing);
-    let columns = override_from_disk(&mut shaders, BUILD_COLUMNS_SHADER_PATH, &mut missing);
-    let density = override_from_disk(&mut shaders, BUILD_DENSITIES_SHADER_PATH, &mut missing);
-    let cells = override_from_disk(&mut shaders, MC_CELLS_SHADER_PATH, &mut missing);
-    let prep = override_from_disk(&mut shaders, MC_PREP_INDIRECT_SHADER_PATH, &mut missing);
-    let vertices = override_from_disk(&mut shaders, MC_VERTICES_SHADER_PATH, &mut missing);
-    let indices = override_from_disk(&mut shaders, MC_INDICES_SHADER_PATH, &mut missing);
-    let collision = override_from_disk(&mut shaders, COLLISION_SHADER_PATH, &mut missing);
+    let landmass =
+        override_from_disk(&mut shaders, BUILD_LANDMASS_SHADER_PATH, EMBEDDED_PREFIX, SHADER_ASSET_ROOT, &mut missing);
+    let columns =
+        override_from_disk(&mut shaders, BUILD_COLUMNS_SHADER_PATH, EMBEDDED_PREFIX, SHADER_ASSET_ROOT, &mut missing);
+    let density =
+        override_from_disk(&mut shaders, BUILD_DENSITIES_SHADER_PATH, EMBEDDED_PREFIX, SHADER_ASSET_ROOT, &mut missing);
+    let cells =
+        override_from_disk(&mut shaders, MC_CELLS_SHADER_PATH, EMBEDDED_PREFIX, SHADER_ASSET_ROOT, &mut missing);
+    let prep = override_from_disk(
+        &mut shaders,
+        MC_PREP_INDIRECT_SHADER_PATH,
+        EMBEDDED_PREFIX,
+        SHADER_ASSET_ROOT,
+        &mut missing,
+    );
+    let vertices =
+        override_from_disk(&mut shaders, MC_VERTICES_SHADER_PATH, EMBEDDED_PREFIX, SHADER_ASSET_ROOT, &mut missing);
+    let indices =
+        override_from_disk(&mut shaders, MC_INDICES_SHADER_PATH, EMBEDDED_PREFIX, SHADER_ASSET_ROOT, &mut missing);
+    let collision =
+        override_from_disk(&mut shaders, COLLISION_SHADER_PATH, EMBEDDED_PREFIX, SHADER_ASSET_ROOT, &mut missing);
     if !missing.is_empty() {
         status.message = format!("F9 could not read {}", missing.join(", "));
         return;
@@ -440,8 +258,8 @@ fn reload_density_shaders(
 }
 
 fn probe_ground_below_cameras(
-    modes: Res<DebugModes>,
-    cameras: Query<(Entity, &Transform), With<FlyCamera>>,
+    modes: Res<GeologyDebugModes>,
+    cameras: Query<(Entity, &Transform), With<HarnessCamera>>,
     mut queue: ResMut<CollisionProbeQueue>,
     mut probe: ResMut<GroundProbe>,
 ) {
@@ -498,9 +316,9 @@ fn collect_ground_probes(mut queue: ResMut<CollisionProbeQueue>, mut probe: ResM
 }
 
 fn keep_camera_above_ground(
-    modes: Res<DebugModes>,
+    modes: Res<GeologyDebugModes>,
     probe: Res<GroundProbe>,
-    mut cameras: Query<(Entity, &mut Transform), With<FlyCamera>>,
+    mut cameras: Query<(Entity, &mut Transform), With<HarnessCamera>>,
 ) {
     if !modes.ground_collision {
         return;
@@ -514,7 +332,7 @@ fn keep_camera_above_ground(
 }
 
 fn draw_block_bounds(
-    modes: Res<DebugModes>,
+    modes: Res<GeologyDebugModes>,
     viewer: Res<GeologyViewer>,
     streamer: Res<VoxelStreamer>,
     mut gizmos: Gizmos,
@@ -529,32 +347,6 @@ fn draw_block_bounds(
         transform.scale = (aabb.half_extents * 2.0).into();
         gizmos.cube(transform, Color::srgba(1.0, 0.0, 1.0, 0.4));
     }
-}
-
-fn spawn_hud(mut commands: Commands) {
-    let text = commands
-        .spawn((
-            HudText,
-            Text::default(),
-            TextFont::from_font_size(16.0),
-            TextColor(Color::srgb(0.8, 1.0, 0.8)),
-            Pickable::IGNORE,
-        ))
-        .id();
-    commands
-        .spawn((
-            Node {
-                position_type: PositionType::Absolute,
-                left: Val::Px(4.0),
-                top: Val::Px(4.0),
-                flex_direction: FlexDirection::Column,
-                padding: UiRect::all(Val::Px(6.0)),
-                ..default()
-            },
-            BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.5)),
-            Pickable::IGNORE,
-        ))
-        .add_child(text);
 }
 
 fn mebibytes(bytes: u64) -> f32 {
@@ -600,28 +392,20 @@ fn log_arena(clock: Res<Time>, queue: Res<VoxelBuildQueue>, mut log: ResMut<Aren
     );
 }
 
-fn update_hud(
-    diagnostics: Res<DiagnosticsStore>,
+fn publish_geology_hud(
     streamer: Res<VoxelStreamer>,
     queue: Res<VoxelBuildQueue>,
     viewer: Res<GeologyViewer>,
-    camera: Single<(Entity, &FreeCamera), With<FlyCamera>>,
-    modes: Res<DebugModes>,
+    camera: Single<(Entity, &FreeCamera), With<HarnessCamera>>,
+    modes: Res<GeologyDebugModes>,
     reload: Res<DensityHotReload>,
     probe: Res<GroundProbe>,
-    pace: Res<RenderPace>,
-    mut text: Single<&mut Text, With<HudText>>,
+    mut hud: ResMut<HarnessHud>,
 ) {
-    let (entity, camera) = *camera;
+    let (entity, _) = *camera;
     let health = queue.health();
-    let fps = diagnostics
-        .get(&FrameTimeDiagnosticsPlugin::FPS)
-        .and_then(|d| d.smoothed())
-        .unwrap_or(0.0);
-    let rendered = format!(
-        "fps {fps:.0}{}   speed {:.0} m/s\naltitude {:.0} m\nvoxel pool {} occupied   {} free   empty {} (hits {})\nqueued {}   dispatched {}   drawn {}   skipped {}   evictions {}\nbuild pipelines {} {}   views {}   in flight {}\narena {} meshes   verts {:.1}/{:.1} MiB   indices {:.1}/{:.1} MiB   build slots {} busy   stalled {}",
-        pace_note(&pace),
-        camera.walk_speed,
+    let mut rendered = format!(
+        "altitude {:.0} m\nvoxel pool {} occupied   {} free   empty {} (hits {})\nqueued {}   dispatched {}   drawn {}   skipped {}   evictions {}\nbuild pipelines {} {}   views {}   in flight {}\narena {} meshes   verts {:.1}/{:.1} MiB   indices {:.1}/{:.1} MiB   build slots {} busy   stalled {}",
         viewer.world_position.y,
         streamer.pool.occupied_slots(),
         streamer.pool.free_slots(),
@@ -644,40 +428,22 @@ fn update_hud(
         health.build_slots,
         health.stalled,
     );
-    let rendered = format!("{rendered}{}", mode_line(&modes));
-    let rendered = if modes.ground_collision {
+    rendered = format!("{rendered}{}", mode_line(&modes));
+    if modes.ground_collision {
         let probed = probe
             .floor(entity)
             .map(|floor| format!("{:.0}", floor - EYE_HEIGHT))
             .unwrap_or_else(|| "out of reach".to_string());
-        format!("{rendered}\nprobed ground {probed} m")
-    } else {
-        rendered
-    };
-    let rendered = if reload.message.is_empty() {
-        rendered
-    } else {
-        format!("{rendered}\n{}", reload.message)
-    };
-    if text.as_str() != rendered {
-        **text = Text::from(rendered);
+        rendered = format!("{rendered}\nprobed ground {probed} m");
     }
+    if !reload.message.is_empty() {
+        rendered = format!("{rendered}\n{}", reload.message);
+    }
+    hud.set_section("geology", rendered);
 }
 
-fn pace_note(pace: &RenderPace) -> &'static str {
-    match (pace.uncapped, pace.idle_for >= IDLE_BEFORE_REACTIVE) {
-        (true, true) => " uncapped idle",
-        (true, false) => " uncapped",
-        (false, true) => " idle",
-        (false, false) => "",
-    }
-}
-
-fn mode_line(modes: &DebugModes) -> String {
+fn mode_line(modes: &GeologyDebugModes) -> String {
     let mut active: Vec<&str> = Vec::new();
-    if modes.wireframe {
-        active.push("wireframe");
-    }
     if modes.block_bounds {
         active.push("bounds");
     }
@@ -693,6 +459,7 @@ fn mode_line(modes: &DebugModes) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use example_harness::shader_reload::shader_disk_path;
 
     const HOT_RELOADED: [&str; 14] = [
         DENSITY_LIBRARY_SHADER,
@@ -712,15 +479,9 @@ mod tests {
     ];
 
     #[test]
-    fn the_embedded_leaf_names_the_disk_file() {
-        assert_eq!(shader_file(DENSITY_LIBRARY_SHADER), "density.wesl");
-        assert_eq!(shader_file(BUILD_DENSITIES_SHADER_PATH), "build_densities.wesl");
-    }
-
-    #[test]
     fn every_hot_reloaded_shader_lies_beside_its_embedded_copy() {
         for embedded in HOT_RELOADED {
-            let path = shader_disk_path(embedded);
+            let path = shader_disk_path(embedded, EMBEDDED_PREFIX, SHADER_ASSET_ROOT);
             assert!(std::path::Path::new(&path).is_file(), "{path} is missing");
         }
     }
@@ -773,10 +534,10 @@ mod tests {
     fn a_camera_asks_for_its_surface_and_its_push_out() {
         let mut app = App::new();
         app.world_mut()
-            .spawn((FlyCamera, Transform::from_xyz(10.0, 240.0, -30.0)));
+            .spawn((HarnessCamera, Transform::from_xyz(10.0, 240.0, -30.0)));
         app.init_resource::<CollisionProbeQueue>()
             .init_resource::<GroundProbe>()
-            .insert_resource(DebugModes {
+            .insert_resource(GeologyDebugModes {
                 ground_collision: true,
                 ..default()
             });
@@ -798,10 +559,10 @@ mod tests {
     #[test]
     fn collision_off_asks_the_gpu_for_nothing() {
         let mut app = App::new();
-        app.world_mut().spawn((FlyCamera, Transform::default()));
+        app.world_mut().spawn((HarnessCamera, Transform::default()));
         app.init_resource::<CollisionProbeQueue>()
             .init_resource::<GroundProbe>()
-            .init_resource::<DebugModes>();
+            .init_resource::<GeologyDebugModes>();
         let probe = app.world_mut().register_system(probe_ground_below_cameras);
         app.world_mut().run_system(probe).unwrap();
         assert!(app.world().resource::<CollisionProbeQueue>().requested.is_empty());
@@ -843,13 +604,13 @@ mod tests {
         let mut app = App::new();
         let probed = app
             .world_mut()
-            .spawn((FlyCamera, Transform::from_xyz(0.0, 5.0, 0.0)))
+            .spawn((HarnessCamera, Transform::from_xyz(0.0, 5.0, 0.0)))
             .id();
         let unprobed = app
             .world_mut()
-            .spawn((FlyCamera, Transform::from_xyz(0.0, 5.0, 0.0)))
+            .spawn((HarnessCamera, Transform::from_xyz(0.0, 5.0, 0.0)))
             .id();
-        app.init_resource::<GroundProbe>().insert_resource(DebugModes {
+        app.init_resource::<GroundProbe>().insert_resource(GeologyDebugModes {
             ground_collision: true,
             ..default()
         });
@@ -883,23 +644,19 @@ mod tests {
     }
 
     #[test]
-    fn pressing_a_teleport_key_moves_the_camera() {
+    fn every_teleport_anchor_waits_in_open_air() {
         let config = GeologyConfig::default();
-        let mut app = App::new();
-        app.insert_resource(config.clone());
-        app.world_mut()
-            .spawn((FlyCamera, Transform::from_xyz(0.0, 5.0, 0.0)));
-        app.init_resource::<ButtonInput<KeyCode>>();
-        app.world_mut()
-            .resource_mut::<ButtonInput<KeyCode>>()
-            .press(KeyCode::Digit2);
-        let warp = app.world_mut().register_system(teleport);
-        app.world_mut().run_system(warp).unwrap();
-        let mut placed = app.world_mut().query_filtered::<&Transform, With<FlyCamera>>();
+        let anchors = geology_anchors(&config);
+        let keys: Vec<KeyCode> = anchors.iter().map(|(key, ..)| *key).collect();
         assert_eq!(
-            placed.single(app.world()).expect("one camera").translation,
-            Vec3::new(-160.0, open_air_y(&config), 0.0)
+            keys,
+            vec![KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3],
+            "the viewer's three teleport keys are 1, 2 and 3"
         );
+        for (_, at, _) in &anchors {
+            assert_eq!(at.y, open_air_y(&config), "an anchor inside the rock teleports the camera into a wall");
+        }
+        assert_eq!(anchors[1].1, Vec3::new(-160.0, open_air_y(&config), 0.0));
     }
 
     use world_geology::marching_cubes::{BLOCK_METRES, PLATEAU_Y, relief_envelope};
@@ -965,13 +722,13 @@ mod tests {
             ratio >= 6.0,
             "a {ratio:.1}:1 sun to sky ratio flattens the relief into matte clay"
         );
-        let sky = SKY_AMBIENT_COLOR.to_srgba();
+        let sky = example_harness::lighting::SKY_AMBIENT_COLOR.to_srgba();
         assert!(
             sky.blue >= sky.red,
             "the fill stands in for the sky, so it must not be warmer than the sun"
         );
         assert!(
-            sky_ambient().brightness > 0.0,
+            example_harness::lighting::sky_ambient(SKY_AMBIENT_ILLUMINANCE).brightness > 0.0,
             "with no ambient the far side of every ridge goes black"
         );
     }
@@ -1016,74 +773,4 @@ mod tests {
         assert!(!app.world().resource::<DensityHotReload>().message.is_empty());
     }
 
-    #[test]
-    fn an_idle_viewer_stops_redrawing_itself() {
-        let mut app = App::new();
-        app.init_resource::<ButtonInput<KeyCode>>()
-            .init_resource::<VoxelStreamer>()
-            .init_resource::<RenderPace>()
-            .init_resource::<WinitSettings>()
-            .init_resource::<Time>()
-            .add_systems(Update, gate_rendering);
-        app.update();
-        assert_eq!(
-            app.world().resource::<WinitSettings>().focused_mode,
-            UpdateMode::Continuous,
-            "a viewer that has just started must keep drawing"
-        );
-        for _ in 0..6 {
-            app.world_mut()
-                .resource_mut::<Time>()
-                .advance_by(Duration::from_millis(500));
-            app.update();
-        }
-        assert_eq!(
-            app.world().resource::<WinitSettings>().focused_mode,
-            UpdateMode::reactive(IDLE_WAKE),
-            "an idle viewer must stop burning the gpu on identical frames"
-        );
-        assert_eq!(
-            app.world().resource::<WinitSettings>().unfocused_mode,
-            UpdateMode::reactive_low_power(IDLE_WAKE_BLURRED),
-            "an idle viewer behind another window must draw even less often"
-        );
-        app.world_mut()
-            .resource_mut::<ButtonInput<KeyCode>>()
-            .press(KeyCode::KeyW);
-        app.update();
-        assert_eq!(
-            app.world().resource::<WinitSettings>().focused_mode,
-            UpdateMode::Continuous,
-            "the first key has to wake the viewer on the same frame"
-        );
-        assert_eq!(
-            app.world().resource::<WinitSettings>().unfocused_mode,
-            UpdateMode::reactive_low_power(ACTIVE_WAKE),
-            "a moving viewer must not throttle the window it is hidden behind"
-        );
-    }
-
-    #[test]
-    fn f8_lets_the_viewer_measure_gpu_cost_without_vsync() {
-        let mut app = App::new();
-        app.init_resource::<ButtonInput<KeyCode>>()
-            .init_resource::<RenderPace>()
-            .add_systems(Update, toggle_uncapped);
-        let window = app.world_mut().spawn(Window::default()).id();
-        app.update();
-        assert_eq!(
-            app.world().get::<Window>(window).unwrap().present_mode,
-            PresentMode::Fifo
-        );
-        app.world_mut()
-            .resource_mut::<ButtonInput<KeyCode>>()
-            .press(KeyCode::F8);
-        app.update();
-        assert_eq!(
-            app.world().get::<Window>(window).unwrap().present_mode,
-            PresentMode::Immediate,
-            "a vsync-locked frame time hides every gpu saving"
-        );
-        assert!(app.world().resource::<RenderPace>().uncapped);
-    }
 }

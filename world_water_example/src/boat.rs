@@ -44,7 +44,10 @@ pub enum BoatSystems {
 
 impl Plugin for BoatPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<BoatFleet>()
+        app.register_type::<BoatFleet>()
+            .register_type::<ChaseCam>()
+            .init_resource::<BoatFleet>()
+            .init_resource::<ChaseCam>()
             .insert_resource(PatrolRoute::circuit())
             .add_systems(Startup, spawn_fleet)
             .add_observer(float_hull)
@@ -61,14 +64,17 @@ impl Plugin for BoatPlugin {
             .add_systems(
                 Update,
                 steer_hulls
+                    .in_set(example_harness::SimulationSystems)
                     .after(BoatSystems::Sail)
                     .before(WakeSystems::Trail),
             )
-            .add_systems(Update, fit_ship_models);
+            .add_systems(Update, fit_ship_models)
+            .add_systems(Update, chase_the_fleet.after(WakeSystems::Trail));
     }
 }
 
-#[derive(Resource)]
+#[derive(Resource, Reflect)]
+#[reflect(Resource, Default)]
 pub struct BoatFleet {
     pub enabled: bool,
     pub speed: f32,
@@ -83,11 +89,29 @@ impl Default for BoatFleet {
     }
 }
 
+#[derive(Resource, Reflect)]
+#[reflect(Resource, Default)]
+pub struct ChaseCam {
+    pub follow: bool,
+    pub behind: f32,
+    pub height: f32,
+}
+
+impl Default for ChaseCam {
+    fn default() -> Self {
+        Self {
+            follow: false,
+            behind: 34.0,
+            height: 12.0,
+        }
+    }
+}
+
 #[derive(Resource)]
-struct PatrolRoute(SampledSpline);
+pub(crate) struct PatrolRoute(SampledSpline);
 
 impl PatrolRoute {
-    fn circuit() -> Self {
+    pub(crate) fn circuit() -> Self {
         Self(patrol_circuit())
     }
 }
@@ -162,7 +186,7 @@ pub fn float_hull(trigger: On<Add<Boat>>, mut commands: Commands) {
     ));
 }
 
-fn rig_hull(trigger: On<Add<Boat>>, mut commands: Commands) {
+pub(crate) fn rig_hull(trigger: On<Add<Boat>>, mut commands: Commands) {
     commands.entity(trigger.entity).insert((
         WakeStraddle,
         WakeRig::hull(HULL_BEAM, HULL_LENGTH, HULL_FULL_SPEED),
@@ -250,7 +274,7 @@ fn fit_ship_models(
     }
 }
 
-fn sail_fleet(
+pub(crate) fn sail_fleet(
     time: Res<Time>,
     fleet: Res<BoatFleet>,
     route: Res<PatrolRoute>,
@@ -286,6 +310,31 @@ fn sail_fleet(
         transform.rotation = Quat::from_rotation_y(boat.heading)
             * Quat::from_rotation_x(pitch)
             * Quat::from_rotation_z(roll);
+    }
+}
+
+fn chase_the_fleet(
+    chase: Res<ChaseCam>,
+    boats: Query<&Transform, With<Boat>>,
+    mut cameras: Query<(&mut Transform, &Name), Without<Boat>>,
+) {
+    if !chase.follow {
+        return;
+    }
+    let Some(ship) = boats.iter().next() else {
+        return;
+    };
+    let behind = chase.behind.max(1.0);
+    let eye = ship.translation + ship.rotation * Vec3::new(0.0, chase.height.max(0.5), behind);
+    let facing = ship.rotation
+        * Quat::from_rotation_x(-(chase.height.max(0.5) / behind).atan());
+    for (mut transform, name) in &mut cameras {
+        let tracked = name.as_str().starts_with("Demo Camera")
+            || name.as_str().starts_with("Water Surface Prepass");
+        if tracked {
+            transform.translation = eye;
+            transform.rotation = facing;
+        }
     }
 }
 
